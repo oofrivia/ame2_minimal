@@ -439,3 +439,14 @@ python -u scripts/neural_mapping/eval_single_frame.py --frames 64 \
 - `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_reach_phase2_clean.json`
 - `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_reach_official_noise.json`
 - `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_reach_phase2_noise.json`
+
+### 上台阶行走录包与离线建图
+
+用学生策略 `modelzoo/g1_gaze_student_16000env_1000it/model_999.pt` 在 `stair_up`（难度 0.6，目标 `--goal_x_range 4.8 5.8`，`--episode_s 24 --video_length 1000`）真实行走 20 s（不开 `--fly`）。通过 `play.py --record_bag`（`lidar_bag_recorder.py`）录制标准 ROS 1 `.bag`（`/livox/lidar` `PointCloud2`、`/odom` `Odometry`、`/tf` `world -> base -> mid360_link`）。机器人全程无重置，水平行进 5.57 m，从坑底（z = -2.0 m）爬完约 11 级台阶到顶台（z = 0.0 m，机体高度净升 +1.80 m、跨度 2.03 m，终点距目标 0.13 m），共录下 194 帧原始单帧扫描（1,719,115 个命中点）和 1000 帧位姿。
+
+离线脚本 `ame2/scripts/neural_mapping/map_from_bag.py` 只读该 `.bag` 与自研单帧权重 `g1LivoxMapping_perframe_phase2.pt`，按与在线传感器一致的 201×101 @ 0.03 m 局部栅格与 `LivoxGlobalProbWinnerPipeline`（`size_m = 14.0`、`overwrite_drop_m = 0.15`）逐帧融合，得到 31,041 个 3 cm 全局高程点。与同行 `--record_nmap` 的射线真值比对（26,633 个对齐格子）：中位误差 0.00 cm、平均误差 1.16 cm、90 分位 0.00 cm、5 cm 内 95.4%、10 cm 内 96.3%。产物不进 git：
+
+- ROS 1 点云包：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_lidar.bag`
+- 建图点云 PLY：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_neural_map.ply`
+- 四视角对比图：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_map_views.png`
+- 固定相机三维建图视频：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_neural_map_3d.mp4`

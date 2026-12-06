@@ -45,6 +45,7 @@ parser.add_argument("--terrain", type=str, default=None, help="Select a single s
 parser.add_argument("--difficulty", type=float, default=None, help="Pin the terrain difficulty (sets difficulty_range=(d, d)).")
 parser.add_argument("--terrain_height", type=float, default=None, help="Pin the selected terrain's height (sets min_height = max_height, making it difficulty-independent); climb_up / climb_down style terrains only.")
 parser.add_argument("--record_nmap", type=str, default=None, help="Student tasks: record env 0's neural map vs. the true terrain to this .npz for --video_length steps, then exit (render with render_neural_map.py).")
+parser.add_argument("--record_bag", type=str, default=None, help="Student tasks: record env 0's single-frame lidar scans, odom, and tf to a ROS 1 .bag for --video_length steps, then exit.")
 parser.add_argument("--goal_x_range", type=float, nargs=2, default=None, help="Override the selected terrain's goal-patch x sampling range (tile-local, m) so commanded goals land far across the terrain feature; requires --terrain.")
 parser.add_argument("--jit_model", type=str, default=None, help="Override LivoxNeuralMapSensorCfg.jit_model_path (relative to ame2/ or absolute).")
 parser.add_argument("--lidar_noise", action="store_true", default=False, help="Enable Mid360RayCasterCfg.enable_noise for this run.")
@@ -812,6 +813,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if args_cli.record_nmap:
         from neural_map_recorder import NeuralMapRecorder
         nmap_recorder = NeuralMapRecorder(env, args_cli.record_nmap)
+    bag_recorder = None
+    if args_cli.record_bag:
+        from lidar_bag_recorder import LidarBagRecorder
+        bag_recorder = LidarBagRecorder(env, args_cli.record_bag)
     # per-video outcome tracking (env 0): reached the commanded goal at least
     # once, and no early termination (fall) during the recording
     video_reached = False
@@ -893,6 +898,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             policy_nn.reset(dones)
             if nmap_recorder is not None:
                 nmap_recorder.step(dones)
+            if bag_recorder is not None:
+                bag_recorder.step(dones)
 
             # --- video outcome tracking (env 0) ---
             if args_cli.video:
@@ -1194,9 +1201,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             if finished_now >= args_cli.eval_episodes or eval_step >= cap:
                 break
 
-        if args_cli.video or nmap_recorder is not None:
+        if args_cli.video or nmap_recorder is not None or bag_recorder is not None:
             timestep += 1
-            # exit after recording one video / neural-map clip
+            # exit after recording one video / neural-map / bag clip
             if timestep == args_cli.video_length:
                 break
 
@@ -1212,6 +1219,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     if nmap_recorder is not None:
         nmap_recorder.save()
+    if bag_recorder is not None:
+        bag_recorder.save()
 
     if args_cli.eval_episodes is not None:
         _write_reach(args_cli.eval_out)
