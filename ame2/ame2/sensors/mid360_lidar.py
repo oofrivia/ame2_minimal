@@ -6,9 +6,10 @@ directions, sensor frame); each scan uses one random contiguous window of
 ``rays_per_scan`` rows (one 0.1 s scan at 10 Hz), shared across all envs
 updated in the same call.
 
-Mid360 sensor artifacts (mixed-pixel ghosts, edge dropout, driver filter,
-near-field pull-ins, ...) are not simulated: :func:`add_noise` is an identity
-placeholder gated by ``Mid360RayCasterCfg.enable_noise``.
+:func:`add_noise` applies the shared Mid-360 artifact model in
+``ame2.mapping.lidar_noise_model`` when ``Mid360RayCasterCfg.enable_noise`` is
+set. The default remains off, so play and training stay noiseless until that
+flag is turned on.
 """
 
 from __future__ import annotations
@@ -68,18 +69,27 @@ def add_noise(
     sensor_pos_w: torch.Tensor,
     ray_dirs_w: torch.Tensor,
     enable: bool = False,
+    generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """Mid360 artifact model (identity placeholder; returns the hits unchanged).
+    """Mid360 artifact model shared with offline mapping samples.
 
     Args:
         ray_hits_w: (E, R, 3) world-frame hit points (misses = inf).
         sensor_pos_w: (E, 3) world sensor origins.
         ray_dirs_w: (E, R, 3) world ray directions.
-        enable: master switch; False (default) skips everything.
+        enable: master switch; False (default) returns the hits unchanged.
+        generator: optional torch generator. A fresh one is used when omitted.
     """
     if not enable:
         return ray_hits_w
-    return ray_hits_w
+    # Lazy import: this module pulls Isaac Lab, and the noise model must stay
+    # importable without a simulator.
+    from ame2.mapping.lidar_noise_model import apply_lidar_noise, sample_noise_cfg
+
+    if generator is None:
+        generator = torch.Generator(device=ray_hits_w.device)
+    cfg = sample_noise_cfg(ray_hits_w.shape[0], generator, ray_hits_w.device)
+    return apply_lidar_noise(ray_hits_w, sensor_pos_w, ray_dirs_w, cfg, generator)
 
 
 def mid360_pattern(cfg: "Mid360PatternCfg", device: str) -> Tuple[torch.Tensor, torch.Tensor]:

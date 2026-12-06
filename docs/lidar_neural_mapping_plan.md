@@ -105,6 +105,8 @@ python scripts/rsl_rl/play.py --headless \
 
 噪声强度按样本随机，并保留一部分干净样本，避免模型只适应某一种噪声。
 
+执行记录见本文第 7 节。
+
 ### 阶段 2：网络、标签与导出
 
 主模型复刻第 2.2 节的 `ReconstructionNet`，使 `LivoxNeuralMapSensor` 不用改调用方式。训练前向返回 logits；导出模块返回 `(mean, logv)`。可用同量级的通道数或显式候选通道做对照，不作为第一版默认。
@@ -223,4 +225,64 @@ npz 和对照视频不进 git。
 
 ```bash
 python scripts/rsl_rl/render_neural_map.py <npz> --out <mp4> --title "<terrain> difficulty 0.93" --workers 4
+
+## 7. 阶段 1 执行记录
+
+状态：完成。没有训练网络，没有改 `LivoxNeuralMapSensor` 的调用方式，也没有打开在线噪声。`Mid360RayCasterCfg.enable_noise` 默认仍是 `False`，`add_noise()` 在关闭时原样返回命中点。
+
+### 新增文件
+
+- `ame2/ame2/mapping/terrains_gen.py`：离线拼静态三角网格。不启动 Isaac Sim，也不做 PhysX 步进。
+- `ame2/ame2/mapping/warp_lidar_sampler.py`：Warp 射线、201×101 测量网格和垂直真值。
+- `ame2/ame2/mapping/lidar_noise_model.py`：训练和 `mid360_lidar.add_noise()` 共用的噪声。
+- `ame2/scripts/neural_mapping/test_phase1.py`、`preview_samples.py`、`offline_imports.py`。
+
+`mapping/__init__.py` 不导入子模块，避免在线传感器在懒加载噪声时把地形生成带进来。
+
+### 网格
+
+训练网格六类：
+
+1. `AME2_TERRAINS_CFG_G1` 里比例非零的 12 种运动地形：`rough`、`stair_down`、`stair_up`、`boxes`、`obstacles`、`climb_up`、`climb_down`、`consecutive`、`gap`、`pallets`、`beam`、`stones`。默认难度 `(0.1, 0.4, 0.7, 1.0)`。难度 0.5 时 12 种都能生成网格。
+2. 随机堆叠、可倾斜的箱体。
+3. 多尺度随机高度场。
+4. 悬空箱体，以及直径约 3–10 cm 的细杆，杆下有地面。
+5. 靠在箱体上的斜梯。
+6. 平地、高墙和立柱。
+
+留出集是另一张 Warp 网格，不是同一张网格上的标记。包含 `test_1`、`test_2`、`pit`、`peak`，以及种子 `seed + 1000003` 的梯子和碎石。留出瓦片在 y 方向再平移 400 m。检查用的一小套库（`rough` 难度 0.5，加五类程序化地形，留出集开着）得到训练网格 29939 顶点、58792 面，留出网格 22288 顶点、36404 面，两组顶点的 y 间隔 388 m，大于射线量程 6 m。
+
+### 采样和噪声
+
+射线表按 Mid-360 自身坐标系存放，+z 朝向传感器顶部，视场大约在 -7° 到 +52°。离线采样先做 `Rx(π)`，让射线朝向地面，对应实机倒挂。不额外叠加 USD 关节的俯仰补偿，因为这些射线没有挂在 `mid360_link` 上。每个样本取 20000 条连续射线，约 30% 的样本再把扫描顺序上的奇数射线丢掉。
+
+雷达高度是局部表面以上 0.65–1.55 m，偏航全向，俯仰和横滚各 ±25°，位置再扰动 ±2 cm，姿态再扰动 ±1.5°。测量网格只用机体偏航，不用这份额外扰动。真值是同一网格上的垂直向下射线，起点在雷达上方 0.9 m，所以更高的顶棚不会被记成地面。无命中是 NaN，不是测量用的空洞哨兵 -3。
+
+自遮挡没有 G1 的 USD，用机体偏航下的直立躯干盒近似：中心在雷达后方 2 cm、离地 0.36 m，半长 `(0.14, 0.16, 0.22)` m。头部支杆落在 0.5 m 近距丢弃里面。顺序和在线传感器一致：先射线，再噪声，再近距和遮挡。
+
+噪声按样本抽样。约 15% 的样本保持干净。打开时：距离标准差 1.5–3 cm 并随距离略增，角度抖动 0.001–0.004 rad；相邻射线距离跳变超过 0.15 m 时混合或丢点；飞点比例 0.5%–2%；50% 的样本丢一个方位扇区，其余丢扫描顺序上 2%–8% 的两端。
+
+### 检查
+
+在 `ame2/` 下执行，解释器是 `/home/leju/miniconda3/envs/ame2-mapping/bin/python`。
+
+```bash
+python -u scripts/neural_mapping/test_phase1.py
+python -u scripts/neural_mapping/preview_samples.py
+```
+
+`test_phase1.py` 通过。记录到的数字：
+
+- 水平面，雷达高度 1 m。偏航 0 和 1.2 rad、其中一帧俯仰 20°，真值相对高度的最大绝对误差是 0 m。
+- 悬空：射线起点下方没有箱体时，格心真值 -1.000 m；箱顶落在雷达上方 0.5 m 时，格心真值 +0.500 m。
+- 干净样本上，测量和真值同时有效的 14324 格，绝对误差中位数约 0，90 分位 0.61 cm。
+- 同一批命中加上噪声后，距离标准差抽到约 1.8–2.4 cm。仍同时有效的射线上，位移中位数 2.3 cm，90 分位 7.4 cm；43142 条有效射线里有 4826 条被丢掉。
+
+预览图是 `stair_up`、悬空杆、斜梯和高度场各一帧，上排是稀疏扫描，下排是垂直真值：
+
+`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase1_preview.png`
+
+对应 npz 不进 git：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase1_preview.npz`。
+
+这一阶段没有重跑 Isaac Sim。在线闭环仍用阶段 0 的官方权重。
 ```
