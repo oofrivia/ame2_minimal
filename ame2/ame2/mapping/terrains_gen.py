@@ -441,8 +441,32 @@ def build_mesh_library(
     include_procedural: bool = True,
     include_holdout: bool = True,
     procedural_per_class: int = 4,
+    holdout_only: bool = False,
 ) -> MeshLibrary:
-    """Build the training mesh and, separately, the held-out mesh."""
+    """Build the training mesh and, separately, the held-out mesh.
+
+    ``holdout_only`` skips the training tiles. The holdout seeds match a full
+    library built with the same ``seed``.
+    """
+    if holdout_only:
+        train = []
+        hold = _holdout_locomotion_tiles(seed) if include_holdout else []
+        if include_procedural and include_holdout:
+            hold_base = seed + 1_000_003
+            hold.append(Tile("ladder_holdout", "holdout", "procedural", None, np.zeros(2), TILE_SIZE,
+                             leaning_ladder(np.random.default_rng(hold_base))))
+            hold.append(Tile("rubble_holdout", "holdout", "procedural", None, np.zeros(2), TILE_SIZE,
+                             rubble(np.random.default_rng(hold_base + 17))))
+        _place(train)
+        _place(hold)
+        if hold:
+            shift = np.array([0.0, 400.0])
+            for tile in hold:
+                tile.origin_xy = tile.origin_xy + shift
+        library = MeshLibrary(tiles=train + hold)
+        library.train_vertices, library.train_faces = _pack(train)
+        library.holdout_vertices, library.holdout_faces = _pack(hold)
+        return library
     train = _locomotion_tiles(difficulties, seed)
     if locomotion_names is not None:
         allowed = set(locomotion_names)
