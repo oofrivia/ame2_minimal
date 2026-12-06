@@ -405,7 +405,7 @@ python -u scripts/neural_mapping/eval_single_frame.py --frames 64 \
 
 原路返回用 `--return_home`，`stair_up` 难度 0.4，4 个环境，700 步（14 s）。env 0 两次都先到目标，再转向，再走回出生点。目标世界坐标跳变超过 1 m 的前后，已观测格子的 5 cm 内占比：drop 0.15 是 89.2% → 89.5%，drop 0 是 89.6% → 92.2%。返回段没有把台阶图擦掉。
 
-默认回合是 16 s，录到 20 s 时机器人会被重置并重新起飞。`play.py --episode_s` 把回合加长，并让目标指令在这段时间里不重新采样。`test_1` 用 `--episode_s 24 --video_length 1000 --fly` 录了连续 20 s：水平路程 5.75 m，从离目标 5.72 m 飞到 0.34 m，途中没有传送。三维线框在长片段上会卡住，这一段用 `render_neural_map.py --no3d` 只保留俯视真值、俯视融合图和航向剖面。文件不进 git：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_test_1_20s.mp4`。
+默认回合是 16 s，录到 20 s 时机器人会被重置并重新起飞。`play.py --episode_s` 把回合加长，并让目标指令在这段时间里不重新采样。`test_1` 用 `--episode_s 24 --video_length 1000 --fly` 录了连续 20 s：水平路程 5.75 m，从离目标 5.72 m 飞到 0.34 m，途中没有传送。`render_neural_map.py` 把已观测格子按机体航向变到世界坐标，同一世界格子后写覆盖，画成随航迹变长的彩色点云；当前雷达回波是红色，真表面是灰色，机体连杆和航迹是黑色。航程大约 6 m、高差大约 1 m，竖向按至少 2.4 倍拉开，否则三维面板会看成平面。三维面板在本进程里逐帧画，不用 fork 出来的 matplotlib 进程池。右侧仍是俯视真值和融合图，以及航向剖面。文件不进 git：俯视版 `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_test_1_20s.mp4`，带拼接点云的 500 帧、20.0 s、25 fps 版本 `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_test_1_20s_3d.mp4`。踩脚石之间的缝在灰色真表面上是坑，彩色融合点云把这些缝填成了地面。
 
 视频由 `render_neural_map.py --workers 4 --dpi 90` 生成，不进 git。八段 2.4 s 的自研飞越：
 
