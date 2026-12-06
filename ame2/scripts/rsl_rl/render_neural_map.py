@@ -49,20 +49,37 @@ def _world_points(d, k: int, height: np.ndarray, keep: np.ndarray) -> np.ndarray
 
 
 def _accumulate(d, clouds: list[np.ndarray]) -> list[np.ndarray]:
-    """Last write at each world cell wins. ``clouds[k]`` is that frame's new points."""
+    """One marker per world cell, pinned to the cell centre.
+
+    The recording grid is attached to the robot, so the same world cell is queried at a
+    different xy every frame. Drawing that raw xy makes the cloud crawl, and a cell on a
+    step edge then changes height by decimetres. Keep the sample closest to the centre.
+    """
     res = float(d["res"])
-    acc: dict[tuple[int, int], tuple[float, float, float]] = {}
+    acc: dict[tuple[int, int], tuple[float, float]] = {}
     trails = []
     for pts in clouds:
         if len(pts):
             ix = np.rint(pts[:, 0] / res).astype(np.int64)
             iy = np.rint(pts[:, 1] / res).astype(np.int64)
-            key = (ix << 32) ^ (iy & np.int64(0xFFFFFFFF))
-            _, rev = np.unique(key[::-1], return_index=True)
-            keep = len(key) - 1 - rev
-            for a, b, row in zip(ix[keep], iy[keep], pts[keep]):
-                acc[(int(a), int(b))] = (float(row[0]), float(row[1]), float(row[2]))
-        trails.append(np.array(list(acc.values()), np.float32) if acc else np.zeros((0, 3), np.float32))
+            dist2 = (pts[:, 0] - ix * res) ** 2 + (pts[:, 1] - iy * res) ** 2
+            order = np.argsort(dist2, kind="stable")
+            key = (ix[order] << 32) ^ (iy[order] & np.int64(0xFFFFFFFF))
+            _, first = np.unique(key, return_index=True)
+            for i in first:
+                j = int(order[i])
+                slot = (int(ix[j]), int(iy[j]))
+                dist = float(dist2[j])
+                old = acc.get(slot)
+                if old is None or dist < old[0]:
+                    acc[slot] = (dist, float(pts[j, 2]))
+        if not acc:
+            trails.append(np.zeros((0, 3), np.float32))
+            continue
+        items = list(acc.items())
+        xy = np.array([[k[0], k[1]] for k, _ in items], np.float64) * res
+        zz = np.array([v[1] for _, v in items], np.float32)
+        trails.append(np.column_stack([xy, zz]).astype(np.float32))
     return trails
 
 
@@ -136,7 +153,8 @@ def _frame(k: int) -> str:
         if len(hits):
             step = max(1, len(hits) // 1800)
             h = hits[::step]
-            ax.scatter(h[:, 0], h[:, 1], h[:, 2], s=3, c="#d62728", depthshade=False, alpha=0.7)
+            # A new non-repeating scan every frame. Keep it light so it is not read as the map shaking.
+            ax.scatter(h[:, 0], h[:, 1], h[:, 2], s=2, c="#d62728", depthshade=False, alpha=0.28)
         body = d["body_pos"][k]
         ax.scatter(body[:, 0], body[:, 1], body[:, 2], s=18, c="k", depthshade=False)
         path = d["base_pos"][: k + 1]
