@@ -250,14 +250,27 @@ def _cylinder(center_xy, radius: float, z0: float, height: float) -> trimesh.Tri
 def stacked_boxes(rng: np.random.Generator, size=TILE_SIZE) -> trimesh.Trimesh:
     parts = [_ground(size)]
     for _ in range(int(rng.integers(5, 9))):
-        dims = rng.uniform(0.35, 1.4, size=3)
-        dims[2] = rng.uniform(0.15, 0.7)
-        center = [
-            rng.uniform(1.5, size[0] - 1.5),
-            rng.uniform(1.5, size[1] - 1.5),
-            rng.uniform(dims[2] / 2, 1.6),
-        ]
-        parts.append(_box(center, dims, yaw=rng.uniform(-np.pi, np.pi), tilt=rng.uniform(-0.25, 0.25)))
+        dims = rng.uniform(0.45, 1.4, size=3)
+        dims[2] = rng.uniform(0.18, 0.75)
+        cx = float(rng.uniform(1.5, size[0] - 1.5))
+        cy = float(rng.uniform(1.5, size[1] - 1.5))
+        yaw = float(rng.uniform(-np.pi, np.pi))
+        tilt = float(rng.uniform(-0.22, 0.22))
+        parts.append(_box([cx, cy, dims[2] / 2], dims, yaw=yaw, tilt=tilt))
+        if rng.random() < 0.6:
+            top_dims = rng.uniform(0.25, 0.85, size=3) * np.minimum(dims, 1.0)
+            top_dims[2] = rng.uniform(0.15, 0.55)
+            dx = float(rng.uniform(-0.2, 0.2))
+            dy = float(rng.uniform(-0.2, 0.2))
+            cz = dims[2] + top_dims[2] / 2 - 0.02
+            parts.append(
+                _box(
+                    [cx + dx, cy + dy, cz],
+                    top_dims,
+                    yaw=float(rng.uniform(-np.pi, np.pi)),
+                    tilt=float(rng.uniform(-0.25, 0.25)),
+                )
+            )
     return _as_mesh(parts)
 
 
@@ -314,7 +327,7 @@ def overhangs_and_poles(rng: np.random.Generator, size=TILE_SIZE) -> trimesh.Tri
     parts = [_ground(size)]
     for _ in range(int(rng.integers(2, 5))):
         dims = [rng.uniform(0.6, 1.6), rng.uniform(0.6, 1.6), rng.uniform(0.2, 0.45)]
-        bottom = rng.uniform(0.45, 1.3)
+        bottom = rng.uniform(0.45, 1.55)
         center = [rng.uniform(2.0, size[0] - 2.0), rng.uniform(2.0, size[1] - 2.0), bottom + dims[2] / 2]
         parts.append(_box(center, dims, yaw=rng.uniform(-np.pi, np.pi)))
     for _ in range(int(rng.integers(6, 13))):
@@ -367,12 +380,7 @@ def _rail(a: np.ndarray, b: np.ndarray, radius: float) -> trimesh.Trimesh:
 
 
 def flat_walls_pillars(rng: np.random.Generator, size=TILE_SIZE) -> trimesh.Trimesh:
-    parts = [_ground(size, thickness=0.05)]
-    # A true flat sheet on z=0, thicker than the ground box top so rays hit a plane.
-    parts.append(trimesh.creation.box(
-        (size[0], size[1], 0.02),
-        trimesh.transformations.translation_matrix([size[0] / 2, size[1] / 2, 0.01]),
-    ))
+    parts = [_ground(size, thickness=0.1)]
     for _ in range(3):
         tall = float(rng.uniform(1.2, 2.2))
         if rng.random() < 0.5:
@@ -411,11 +419,12 @@ _PROCEDURAL = (
 )
 
 
-def _procedural_tiles(seed: int) -> list[Tile]:
+def _procedural_tiles(seed: int, per_class: int = 4) -> list[Tile]:
     tiles = []
     for i, (name, split, fn) in enumerate(_PROCEDURAL):
-        rng = np.random.default_rng(seed + 10_000 + i)
-        tiles.append(Tile(name, split, "procedural", None, np.zeros(2), TILE_SIZE, fn(rng)))
+        for k in range(per_class):
+            rng = np.random.default_rng(seed + 10_000 + i * 100 + k)
+            tiles.append(Tile(name, split, "procedural", None, np.zeros(2), TILE_SIZE, fn(rng)))
     # Independent seeds, not the training ladder or the locomotion stones.
     hold_base = seed + 1_000_003
     tiles.append(Tile("ladder_holdout", "holdout", "procedural", None, np.zeros(2), TILE_SIZE,
@@ -431,6 +440,7 @@ def build_mesh_library(
     locomotion_names: tuple[str, ...] | None = None,
     include_procedural: bool = True,
     include_holdout: bool = True,
+    procedural_per_class: int = 4,
 ) -> MeshLibrary:
     """Build the training mesh and, separately, the held-out mesh."""
     train = _locomotion_tiles(difficulties, seed)
@@ -438,7 +448,7 @@ def build_mesh_library(
         allowed = set(locomotion_names)
         train = [t for t in train if t.name in allowed]
     if include_procedural:
-        procedural = _procedural_tiles(seed)
+        procedural = _procedural_tiles(seed, per_class=procedural_per_class)
         train.extend(t for t in procedural if t.split == "train")
         hold_extra = [t for t in procedural if t.split == "holdout"]
     else:

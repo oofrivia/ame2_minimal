@@ -60,6 +60,25 @@ def _raycast_kernel(
         hits[tid] = wp.vec3(1.0e10, 1.0e10, 1.0e10)
 
 
+@wp.kernel
+def _raycast_normal_kernel(
+    mesh_id: wp.uint64,
+    starts: wp.array(dtype=wp.vec3),
+    dirs: wp.array(dtype=wp.vec3),
+    max_dist: float,
+    hits: wp.array(dtype=wp.vec3),
+    normal_z: wp.array(dtype=float),
+):
+    tid = wp.tid()
+    query = wp.mesh_query_ray(mesh_id, starts[tid], dirs[tid], max_dist)
+    if query.result:
+        hits[tid] = starts[tid] + query.t * dirs[tid]
+        normal_z[tid] = query.normal[2]
+    else:
+        hits[tid] = wp.vec3(1.0e10, 1.0e10, 1.0e10)
+        normal_z[tid] = 0.0
+
+
 def _as_wp_vec3(tensor: torch.Tensor, device: str):
     flat = tensor.detach().contiguous().reshape(-1, 3).to(dtype=torch.float32)
     return wp.from_torch(flat, dtype=wp.vec3), flat.shape[0]
@@ -100,6 +119,35 @@ class WarpRaycaster:
             )
         hits = torch.where(hits.abs().amax(-1, keepdim=True) > 1.0e6, torch.full_like(hits, float("inf")), hits)
         return hits.reshape(shape)
+
+    def cast_with_normal_z(
+        self,
+        starts: torch.Tensor,
+        dirs: torch.Tensor,
+        max_dist: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        shape = starts.shape
+        starts = starts.reshape(-1, 3).to(self.torch_device, dtype=torch.float32)
+        dirs = dirs.reshape(-1, 3).to(self.torch_device, dtype=torch.float32)
+        dirs = dirs / dirs.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        hits = torch.empty_like(starts)
+        nz = torch.empty(starts.shape[0], dtype=torch.float32, device=self.torch_device)
+        for offset in range(0, starts.shape[0], _CAST_CHUNK):
+            sl = slice(offset, offset + _CAST_CHUNK)
+            wp_starts, n = _as_wp_vec3(starts[sl], self.device)
+            wp_dirs, _ = _as_wp_vec3(dirs[sl], self.device)
+            wp_hits, _ = _as_wp_vec3(hits[sl], self.device)
+            wp_nz = wp.from_torch(nz[sl].contiguous(), dtype=wp.float32)
+            wp.launch(
+                _raycast_normal_kernel,
+                dim=n,
+                inputs=[self.mesh.id, wp_starts, wp_dirs, float(max_dist), wp_hits, wp_nz],
+                device=self.device,
+            )
+        miss = hits.abs().amax(-1) > 1.0e6
+        hits = torch.where(miss.unsqueeze(-1), torch.full_like(hits, float("inf")), hits)
+        nz = torch.where(miss, torch.zeros_like(nz), nz)
+        return hits.reshape(shape), nz.reshape(shape[:-1])
 
 
 def rpy_matrix(roll: torch.Tensor, pitch: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
@@ -247,26 +295,61 @@ class LidarSampler:
         hi = self._xy_max[choice] - margin
         xy = lo + (hi - lo) * self._u(generator, b, 2)
         center = 0.5 * (self._xy_min[choice] + self._xy_max[choice])
-        high = self._down(xy, 30.0, 40.0)
+        high, _ = self._down_with_normal(xy, 30.0, 40.0)
         miss = ~torch.isfinite(high[:, 2])
         if bool(miss.any()):
             xy = torch.where(miss.unsqueeze(-1), center, xy)
-            high = self._down(xy, 30.0, 40.0)
-        low = self._down(xy, 0.25, 2.0)
-        gap = high[:, 2] - low[:, 2]
-        use_low = torch.isfinite(low[:, 2]) & torch.isfinite(high[:, 2]) & (gap > 0.35) & (self._u(generator, b) < 0.5)
-        ground_z = torch.where(use_low, low[:, 2], high[:, 2])
+            high, _ = self._down_with_normal(xy, 30.0, 40.0)
+        # Only spawn below an overhang when a true walkable air gap exists:
+        # hit the underside of the top surface (normal_z < 0), then a floor below
+        # it (normal_z > 0) with >= 0.90 m clearance so solid stairs are never entered.
+        probe_top = torch.where(torch.isfinite(high[:, 2]), high[:, 2] - 0.05, torch.full_like(high[:, 2], -10.0))
+        under, under_nz = self._down_with_normal(xy, probe_top, 5.0)
+        has_under = torch.isfinite(under[:, 2]) & (under_nz < -0.1)
+        probe_under = torch.where(has_under, under[:, 2] - 0.05, torch.full_like(under[:, 2], -10.0))
+        floor, floor_nz = self._down_with_normal(xy, probe_under, 5.0)
+        clearance = under[:, 2] - floor[:, 2]
+        can_stand_under = (
+            has_under
+            & torch.isfinite(floor[:, 2])
+            & (floor_nz > 0.1)
+            & (clearance >= 0.90)
+        )
+        use_low = can_stand_under & (self._u(generator, b) < 0.5)
+        ground_z = torch.where(use_low, floor[:, 2], high[:, 2])
         ground_z = torch.where(torch.isfinite(ground_z), ground_z, torch.zeros_like(ground_z))
 
         height = 0.65 + 0.90 * self._u(generator, b)
+        max_under_h = (clearance - 0.15).clamp(min=0.65, max=1.55)
+        under_height = 0.65 + (max_under_h - 0.65) * self._u(generator, b)
+        height = torch.where(use_low, under_height, height)
+
         yaw = (self._u(generator, b) * 2 - 1) * math.pi
         pitch = (self._u(generator, b) * 2 - 1) * math.radians(25.0)
         roll = (self._u(generator, b) * 2 - 1) * math.radians(25.0)
-        jitter = (self._u(generator, b, 3) * 2 - 1) * 0.02
-        pos = torch.stack([xy[:, 0], xy[:, 1], ground_z + height], dim=-1) + jitter
-        yaw_ray = yaw + (self._u(generator, b) * 2 - 1) * math.radians(1.5)
-        pitch_ray = pitch + (self._u(generator, b) * 2 - 1) * math.radians(1.5)
-        roll_ray = roll + (self._u(generator, b) * 2 - 1) * math.radians(1.5)
+        pos_nom = torch.stack([xy[:, 0], xy[:, 1], ground_z + height], dim=-1)
+
+        noise_on = (self._u(generator, b) >= clean_probability) if apply_noise else torch.zeros(
+            b, dtype=torch.bool, device=self.device
+        )
+        # Small sensor-to-body extrinsic mismatch on noisy samples: rays are cast
+        # from the perturbed pose, then projected back into the nominal frame.
+        dp = torch.stack(
+            [
+                (self._u(generator, b) * 2 - 1) * 0.01,
+                (self._u(generator, b) * 2 - 1) * 0.01,
+                (self._u(generator, b) * 2 - 1) * 0.005,
+            ],
+            dim=-1,
+        )
+        dyaw = (self._u(generator, b) * 2 - 1) * math.radians(1.0)
+        dpitch = (self._u(generator, b) * 2 - 1) * math.radians(0.5)
+        droll = (self._u(generator, b) * 2 - 1) * math.radians(0.5)
+        mask_f = noise_on.to(dtype=pos_nom.dtype)
+        pos_true = pos_nom + dp * mask_f.unsqueeze(-1)
+        yaw_true = yaw + dyaw * mask_f
+        pitch_true = pitch + dpitch * mask_f
+        roll_true = roll + droll * mask_f
 
         table = self._ray_table
         n_total = table.shape[0]
@@ -274,26 +357,35 @@ class LidarSampler:
         # One window per sample. Gather stays on the scan-order axis.
         offset = torch.arange(RAYS_PER_SCAN, device=self.device).view(1, -1)
         dirs_s = table[(starts.unsqueeze(1) + offset).clamp(max=n_total - 1)]
-        rot = rpy_matrix(roll_ray, pitch_ray, yaw_ray)
-        dirs_w = torch.einsum("bij,brj->bri", rot, dirs_s)
-        origins = pos.unsqueeze(1).expand(b, RAYS_PER_SCAN, 3)
+        rot_true = rpy_matrix(roll_true, pitch_true, yaw_true)
+        rot_nom = rpy_matrix(roll, pitch, yaw)
+        dirs_w = torch.einsum("bij,brj->bri", rot_true, dirs_s)
+        origins = pos_true.unsqueeze(1).expand(b, RAYS_PER_SCAN, 3)
         hits = self.caster.cast(origins, dirs_w, MAX_RANGE_M)
 
-        noise_on = self._u(generator, b) >= clean_probability
         if apply_noise and bool(noise_on.any()):
             cfg = sample_noise_cfg(b, generator, self.device)
-            hits = apply_lidar_noise(hits, pos, dirs_w, cfg, generator, enable=noise_on)
+            hits = apply_lidar_noise(hits, pos_true, dirs_w, cfg, generator, enable=noise_on)
         thin = self._u(generator, b) < thin_probability
         if bool(thin.any()):
             hits = hits.clone()
             hits[thin, 1::2] = float("inf")
-        hits = drop_near_and_body(hits, pos, dirs_w, yaw, ground_z)
-        measurement = scatter_measurement(hits, pos, yaw)
-        gt = self.ground_truth(pos, yaw)
+        hits = drop_near_and_body(hits, pos_true, dirs_w, yaw, ground_z)
+
+        # Re-express sensor-frame returns through the nominal calibration so
+        # extrinsic error shows up between measurement and ground truth.
+        finite = torch.isfinite(hits).all(-1)
+        rel_true = torch.where(finite.unsqueeze(-1), hits - pos_true.unsqueeze(1), torch.zeros_like(hits))
+        rot_err = torch.bmm(rot_nom, rot_true.transpose(-1, -2))
+        hits_nom = pos_nom.unsqueeze(1) + torch.einsum("bij,brj->bri", rot_err, rel_true)
+        hits_nom = torch.where(finite.unsqueeze(-1), hits_nom, torch.full_like(hits_nom, float("inf")))
+
+        measurement = scatter_measurement(hits_nom, pos_nom, yaw)
+        gt = self.ground_truth(pos_nom, yaw)
         names = [self.tiles[int(i)].name for i in choice.tolist()]
         return {
-            "hits_w": hits,
-            "sensor_pos_w": pos,
+            "hits_w": hits_nom,
+            "sensor_pos_w": pos_nom,
             "ray_dirs_w": dirs_w,
             "yaw": yaw,
             "pitch": pitch,
@@ -330,8 +422,6 @@ class LidarSampler:
         origins = pos.unsqueeze(1).expand(b, r, 3)
         hits = self.caster.cast(origins, dirs_w, MAX_RANGE_M)
         if apply_noise:
-            if generator is None:
-                generator = torch.Generator(device=self.device)
             cfg = sample_noise_cfg(b, generator, self.device)
             hits = apply_lidar_noise(hits, pos, dirs_w, cfg, generator)
         if ground_z is None:
@@ -365,8 +455,14 @@ class LidarSampler:
         valid = torch.isfinite(hits).all(-1) & (rel_z <= OVERHANG_ABOVE_M + 1e-3)
         return torch.where(valid, rel_z, torch.full_like(rel_z, float("nan")))
 
-    def _down(self, xy: torch.Tensor, z: float, max_dist: float) -> torch.Tensor:
-        starts = torch.stack([xy[:, 0], xy[:, 1], torch.full_like(xy[:, 0], z)], dim=-1)
+    def _down_with_normal(
+        self,
+        xy: torch.Tensor,
+        z: float | torch.Tensor,
+        max_dist: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        z_t = z if torch.is_tensor(z) else torch.full_like(xy[:, 0], float(z))
+        starts = torch.stack([xy[:, 0], xy[:, 1], z_t], dim=-1)
         dirs = torch.zeros_like(starts)
         dirs[:, 2] = -1.0
-        return self.caster.cast(starts, dirs, max_dist)
+        return self.caster.cast_with_normal_z(starts, dirs, max_dist)

@@ -19,7 +19,7 @@ import numpy as np
 import torch
 import trimesh
 
-from ame2.mapping.lidar_noise_model import LidarNoiseCfg, apply_lidar_noise
+from ame2.mapping.lidar_noise_model import LidarNoiseCfg, apply_lidar_noise, sample_noise_cfg
 from ame2.mapping.terrains_gen import HOLDOUT_NAMES, Tile, build_mesh_library
 from ame2.mapping.warp_lidar_sampler import (
     GRID_L,
@@ -214,10 +214,51 @@ def test_library_keeps_holdout_off_the_training_mesh() -> None:
     assert set(batch["tile_names"]).issubset(train_names)
 
 
+def test_noise_default_rng_advances() -> None:
+    device = "cpu"
+    origin = torch.zeros(2, 3)
+    dirs = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]).expand(2, 2, 3)
+    hits = origin.unsqueeze(1) + dirs * 2.0
+    cfg1 = sample_noise_cfg(2, None, device)
+    cfg2 = sample_noise_cfg(2, None, device)
+    assert not torch.equal(cfg1.range_std_m, cfg2.range_std_m), "default RNG must advance"
+    out1 = apply_lidar_noise(hits, origin, dirs, cfg1, None)
+    out2 = apply_lidar_noise(hits, origin, dirs, cfg2, None)
+    assert not torch.equal(out1, out2)
+
+
+def test_sampler_never_spawns_inside_solid() -> None:
+    library = build_mesh_library(
+        seed=0,
+        difficulties=(0.7,),
+        locomotion_names=("stair_down", "climb_down", "pallets"),
+        include_procedural=True,
+        include_holdout=False,
+        procedural_per_class=2,
+    )
+    train_v, train_f = library.mesh_arrays("train")
+    sampler = LidarSampler(train_v, train_f, library.tiles_for("train"))
+    gen = torch.Generator(device=sampler.device).manual_seed(7)
+    batch = sampler.sample(128, gen, clean_probability=1.0, thin_probability=0.0, apply_noise=False)
+    pos = batch["sensor_pos_w"]
+    up = torch.zeros_like(pos)
+    up[:, 2] = 1.0
+    up_hits, up_nz = sampler.caster.cast_with_normal_z(pos, up, 10.0)
+    above = torch.isfinite(up_hits).all(-1)
+    # Any surface directly above the sensor must be the underside of an overhang,
+    # never the inside of a solid stair or box, and at least 12 cm clear.
+    if bool(above.any()):
+        dz = up_hits[above, 2] - pos[above, 2]
+        assert bool((up_nz[above] < -0.1).all()), up_nz[above].tolist()
+        assert float(dz.min()) >= 0.12, float(dz.min())
+    print(f"  128 poses checked: {int(above.sum())} under real overhangs, 0 inside solids")
+
+
 def main() -> None:
     tests = [
         test_noise_row_can_stay_clean,
         test_noise_moves_a_hit,
+        test_noise_default_rng_advances,
         test_depth_jump_can_drop,
         test_sector_dropout,
         test_scatter_keeps_highest_hit,
@@ -225,6 +266,7 @@ def main() -> None:
         test_overhang_keeps_only_the_near_surface,
         test_plane_ground_truth_follows_yaw_not_pitch,
         test_library_keeps_holdout_off_the_training_mesh,
+        test_sampler_never_spawns_inside_solid,
     ]
     for test in tests:
         print(f"RUN {test.__name__}", flush=True)
