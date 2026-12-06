@@ -54,6 +54,8 @@ parser.add_argument("--terrains", type=str, default=None, help="Comma-separated 
 parser.add_argument("--terrain_rows", type=int, default=None, help="Terrain-generator rows when --terrains is set.")
 parser.add_argument("--eval_episodes", type=int, default=None, help="Student play: finish this many episodes per env, write reach/early-stop stats, then exit.")
 parser.add_argument("--episode_s", type=float, default=None, help="Override episode length in seconds and hold the pose command for that long. Use this for recordings longer than the 16 s default, which otherwise resets the robot.")
+parser.add_argument("--viewer_eye", type=float, nargs=3, default=None, help="Third-person camera eye in the robot frame (x y z).")
+parser.add_argument("--viewer_lookat", type=float, nargs=3, default=None, help="Third-person camera look-at point in the robot frame (x y z).")
 parser.add_argument("--eval_out", type=str, default=None, help="JSON path for --eval_episodes.")
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
@@ -607,6 +609,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.scene.terrain.terrain_generator.curriculum = False
         _REACH["limit"] = args_cli.eval_episodes
 
+    if args_cli.viewer_eye is not None:
+        env_cfg.viewer.eye = tuple(args_cli.viewer_eye)
+        print(f"[INFO] viewer.eye = {env_cfg.viewer.eye}")
+    if args_cli.viewer_lookat is not None:
+        env_cfg.viewer.lookat = tuple(args_cli.viewer_lookat)
+        print(f"[INFO] viewer.lookat = {env_cfg.viewer.lookat}")
+
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     if args_cli.eval_episodes is not None:
@@ -1014,7 +1023,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                         attention_weights is not None
                         and attention_weights.reshape(-1).numel() == xyz_nm.shape[0]
                     )
-                    if attn_matches:
+                    # Video: the spheres are the elevation grid the policy reads. Colour by
+                    # height and skip the uncertainty spikes, the raw scan and the full
+                    # model-input grid, which otherwise cover the robot.
+                    if args_cli.video:
+                        est_rel = nm_data[:, :, 0]
+                        lo = torch.quantile(est_rel.detach().reshape(-1).float(), 0.05)
+                        hi = torch.quantile(est_rel.detach().reshape(-1).float(), 0.95)
+                        norm_h = ((est_rel - lo) / (hi - lo + 1e-6)).clamp(0.0, 1.0)
+                        marker_indices = (norm_h.reshape(-1) * (num_shades - 1)).long()
+                        neural_map_est_markers.visualize(translations=xyz_nm, marker_indices=marker_indices)
+                    elif attn_matches:
                         attn = attention_weights.squeeze(1).reshape(-1) # (E*504)
                         min_w = torch.min(attn)
                         max_w = torch.max(attn)
@@ -1024,25 +1043,26 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                     else:
                         neural_map_est_markers.visualize(translations=xyz_nm)
 
-                    # uncertainty: cylinder height = 1-sigma std (m)
-                    unc_flat = unc.reshape(-1)
-                    unc_scales = torch.ones((unc_flat.shape[0], 3), device=unc.device)
-                    std_flat = unc_flat.clamp_min(1e-6).sqrt()
-                    unc_scales[:, 2] = torch.clamp(std_flat, min=0.01, max=1.0)
+                    if not args_cli.video:
+                        # uncertainty: cylinder height = 1-sigma std (m)
+                        unc_flat = unc.reshape(-1)
+                        unc_scales = torch.ones((unc_flat.shape[0], 3), device=unc.device)
+                        std_flat = unc_flat.clamp_min(1e-6).sqrt()
+                        unc_scales[:, 2] = torch.clamp(std_flat, min=0.01, max=1.0)
 
-                    if attn_matches:
-                        neural_map_unc_markers.visualize(translations=xyz_nm, scales=unc_scales, marker_indices=marker_indices)
-                    else:
-                        neural_map_unc_markers.visualize(translations=xyz_nm, scales=unc_scales)
+                        if attn_matches:
+                            neural_map_unc_markers.visualize(translations=xyz_nm, scales=unc_scales, marker_indices=marker_indices)
+                        else:
+                            neural_map_unc_markers.visualize(translations=xyz_nm, scales=unc_scales)
 
-                    # terminal readout: std stats of the queried map (viewed env)
-                    std_env = unc[env_idx].clamp_min(0.0).sqrt()
-                    print(f"neural_map std (env {env_idx}): "
-                          f"mean {float(std_env.mean()):.3f}  min {float(std_env.min()):.3f}  "
-                          f"max {float(std_env.max()):.3f}", end="\r", flush=True)
-                    
+                        # terminal readout: std stats of the queried map (viewed env)
+                        std_env = unc[env_idx].clamp_min(0.0).sqrt()
+                        print(f"neural_map std (env {env_idx}): "
+                              f"mean {float(std_env.mean()):.3f}  min {float(std_env.min()):.3f}  "
+                              f"max {float(std_env.max()):.3f}", end="\r", flush=True)
+
                     # B) local scan grid (per-frame model input)
-                    if hasattr(nm_sensor, "_sensor_z_local"):
+                    if not args_cli.video and hasattr(nm_sensor, "_sensor_z_local"):
                         z_local = nm_sensor._sensor_z_local # (E, Ls, Ws)
                         B, Ls, Ws = z_local.shape
                         em_cfg = nm_sensor.cfg
@@ -1077,7 +1097,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                         local_scan_markers.visualize(translations=xyz_em)
 
                     # C) raw lidar point cloud
-                    if hasattr(nm_sensor, "_raw_hits_w"):
+                    if not args_cli.video and hasattr(nm_sensor, "_raw_hits_w"):
                         raw_hits = nm_sensor._raw_hits_w
                         # hits are tagged per env; draw only the viewed env
                         if hasattr(nm_sensor, "_raw_hits_env"):

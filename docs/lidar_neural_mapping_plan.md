@@ -450,3 +450,5 @@ python -u scripts/neural_mapping/eval_single_frame.py --frames 64 \
 - 建图点云 PLY：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_neural_map.ply`
 - 四视角对比图：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_map_views.png`
 - 固定相机三维建图视频：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_neural_map_3d.mp4`
+
+同一学生策略、同一 `stair_up` 种子，只换部署用的建图 TorchScript。`--video` 时第三视角跟随机体，画面里的色球是策略读到的 26×15 高程图（按当帧高度从蓝到红），不确定度尖峰、原始扫描和单帧输入栅格不画。官方 `g1LivoxMapping_perframe.pt` 和自研 `g1LivoxMapping_perframe_phase2.pt` 各录 10 s（500 步）：两次都到达目标，没有早停。对比视频不进 git：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_map_compare.mp4`。
