@@ -29,7 +29,7 @@
 - `mid360_raydirs.npy` 为 800000 条真实扫描顺序的单位方向。实测俯仰约 -7.21° 到 +52.16°，方位 ±180°。10 Hz 更新时随机截取连续 20000 条。
 - 传感器挂在 `mid360_link`，倒挂（roll = π）再叠加标定俯仰残差。最大距离 6 m。
 - 学生配置打开连杆包围盒自遮挡和 0.5 m 近距丢弃。
-- `add_noise()` 目前原样返回命中点，`enable_noise` 默认为关。
+- `add_noise()` 调用 `ame2.mapping.lidar_noise_model`。`enable_noise` 默认为关，关闭时原样返回命中点。
 
 ### 2.2 内置单帧模型
 
@@ -124,6 +124,8 @@ python scripts/rsl_rl/play.py --headless \
 单卡 RTX 4090 D、在线采样、AdamW、bf16。模型只有约 3.5 万参数，以数十万步为收敛检查点，而不是事先定死步数。
 
 导出用 `torch.jit.script` 再 freeze。在 batch 为 1、2、4、8、64、512、2048 时核对 eager 与脚本输出，避免 `LivoxNeuralMapSensor` 的 2 次幂 padding 触发 CUDA 对齐错误。
+
+执行记录见本文第 8 节。
 
 ### 阶段 3：仿真验证
 
@@ -285,4 +287,54 @@ python -u scripts/neural_mapping/preview_samples.py
 对应 npz 不进 git：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase1_preview.npz`。
 
 这一阶段没有重跑 Isaac Sim。在线闭环仍用阶段 0 的官方权重。
+
+## 8. 阶段 2 执行记录
+
+状态：完成。没有改 `LivoxNeuralMapSensor` 的调用方式，默认权重仍是官方 `g1LivoxMapping_perframe.pt`。自研脚本写在 `ame2/ame2/NN_models/g1LivoxMapping_perframe_phase2.pt`，留到阶段 3 再换上去。没有重跑 Isaac Sim。
+
+### 网络
+
+`ReconstructionNet` 按第 2.2 节复刻，参数量 35395。训练前向返回三模式 logits。`ExportReconstruction` 返回 `(mean, logv)`：高度是 argmax 对应的候选，不是混合均值；`logv` 是 `softmax(logits / T)` 下三个候选的混合方差再取对数。截尾均值与官方脚本一致：3×3 去掉最大和最小，至少 3 个有效格，且极差不超过 0.30 m，否则该候选为 -3。
+
+对照网络是门控残差 U-Net，28146 个参数，直接回归高度和对数方差，损失是 β-NLL（β=0.5），再乘真值梯度权重。它不进入传感器。
+
+### 训练
+
+在 `ame2/` 下，解释器 `/home/leju/miniconda3/envs/ame2-mapping/bin/python`：
+
+```bash
+python -u scripts/neural_mapping/test_phase2.py
+python -u scripts/neural_mapping/train_mapping.py --steps 8000 --batch 8 --arch both
+```
+
+`test_phase2.py` 通过。训练网格是全部比例非零的运动地形，难度 0.1、0.4、0.7、1.0，再加五类程序化地形，共 53 块、223100 顶点。留出网格另算。优化器 AdamW，学习率 1e-3，权重衰减 1e-4，CUDA bf16。每个 step 在线抽 8 帧。留出验证集固定 16 帧。
+
+标签容差 5 cm。真值梯度大的格子权重大；有测量但应判空洞的格子，权重大于“保留原始测量”。约 2000 步之后，三模式模型在留出集上的覆盖率不再上升，所以没有再跑到数十万步。保留的是覆盖率最高的那一步（第 7400 步）。
+
+温度在留出集上从 0.02 搜到 3.2。最低分落在网格端点 0.020。非空预测的误差中位数约 0.5 cm，而方差有 1e-4 的下限，标准差下不去 1 cm，所以不确定度还贴在这个地板上，和误差的相关性只有 0.08。官方温度 0.1 仍是参照，不是这次数值搜索的结果。
+
+### 留出集数字
+
+同一批 16 帧。覆盖率是真值有效的格子里，预测与真值相差不超过 5 cm 的比例；预测成空洞算没覆盖。复制测量是把原始测量留下、空洞仍为空洞。
+
+| 模型 | 5 cm 覆盖率 | 非空预测中位数 | 非空预测 5 cm 内 | 边缘召回 |
+| --- | --- | --- | --- | --- |
+| 复制测量 | 17.4% | 0.77 cm | 90.9% | — |
+| 三模式（第 7400 步） | 26.8% | 0.51 cm | 96.3% | 3.4% |
+| 门控 U-Net（第 6000 步） | 43.6% | 6.17 cm | 43.6% | 6.1% |
+
+三模式模型还记下：模式准确率 93.3%（模式 0/1/2 召回 82.4% / 70.4% / 98.5%），有测量但应判空洞的格子剔除 76.7%，补上的空洞里 95.6% 落在真值 5 cm 内。非空预测的平均误差 1.96 cm，90 分位 2.39 cm。
+
+U-Net 能填更多空洞，所以覆盖率更高，但非空预测的中位数是 6.2 cm、90 分位 43 cm，损失在正负之间晃。它几乎给每个格子都出一个高度，没有“保持未知”。在这批稀疏雷达上，三模式分类的高度更干净。边缘召回两者都低：台阶两侧极差超过 0.30 m 时截尾均值会被丢掉，没有直接命中的边缘格子三个候选里没有一个靠近真值。
+
+### 导出
+
+`torch.jit.script` 之后再 `freeze`。batch 1、2、4、8、64、512、2048 上，高度最大绝对误差不超过 1.2e-7，对数方差不超过 8.9e-4。另外核对了 batch 3，确认没有把 batch 写死。传感器加载时还会再 freeze 一次；脚本本身不绑固定 batch。
+
+预览是留出集上的四帧，上排测量，中排真值，下排三模式预测：
+
+`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase2_preview.png`
+
+训练日志不进 git：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase2_train.json`。
+
 ```
