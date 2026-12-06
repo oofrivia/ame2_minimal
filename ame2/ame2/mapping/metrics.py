@@ -127,24 +127,23 @@ def _corr(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a * b).mean() / denom)
 
 
-def temperature_scale_gap(
+def temperature_nll(
     logits: torch.Tensor,
     measurement: torch.Tensor,
     gt: torch.Tensor,
     temperature: float,
 ) -> float:
-    """Mean |log std - log error| on non-hole predictions. Lower is a better scale."""
-    from ame2.mapping.recon_net import mode_candidates
+    """Gaussian NLL of non-hole prediction errors under the tempered mixture variance."""
+    from ame2.mapping.recon_net import decode_modes
 
-    cand = mode_candidates(measurement.unsqueeze(1))
-    prob = torch.softmax(logits.float() / temperature, dim=1)
-    mix = torch.sum(prob * cand, dim=1)
-    second = torch.sum(prob * cand * cand, dim=1)
-    std = (second - mix * mix).clamp_min(0.0).add(1e-4).sqrt()
-    index = logits.argmax(dim=1)
-    mean = cand.gather(1, index.unsqueeze(1)).squeeze(1)
-    ok = torch.isfinite(gt) & (mean > VALID_ABOVE) & (mean > HOLE + 0.1)
+    x = measurement.unsqueeze(1)
+    temp = torch.tensor(float(temperature), device=logits.device, dtype=logits.dtype)
+    mean, logv = decode_modes(logits.float(), x.float(), temp)
+    pred = mean[:, 0]
+    lv = logv[:, 0]
+    ok = torch.isfinite(gt) & (pred > VALID_ABOVE) & (pred > HOLE + 0.1)
     if int(ok.sum()) < 20:
         return float("inf")
-    err = (mean - gt).abs().clamp_min(1e-3)
-    return float((std[ok].clamp_min(1e-3).log() - err[ok].log()).abs().mean())
+    err2 = (pred[ok] - gt[ok]).pow(2)
+    var = lv[ok].exp()
+    return float(0.5 * (lv[ok] + err2 / var).mean())

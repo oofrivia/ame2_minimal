@@ -2,7 +2,7 @@
 
 Run from ``ame2/`` with the ame2-mapping interpreter:
 
-    python scripts/neural_mapping/train_mapping.py --steps 8000 --batch 8
+    python scripts/neural_mapping/train_mapping.py --steps 20000 --batch 8
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ offline_imports.prepare()
 import torch
 
 from ame2.mapping.label_and_loss import beta_nll_loss, focal_mode_loss, make_labels
-from ame2.mapping.metrics import summarize_prediction, temperature_scale_gap
+from ame2.mapping.metrics import summarize_prediction, temperature_nll
 from ame2.mapping.recon_net import (
     ExportReconstruction,
     GatedResidualUNet,
@@ -33,7 +33,9 @@ from ame2.mapping.terrains_gen import build_mesh_library
 from ame2.mapping.warp_lidar_sampler import LidarSampler
 
 ARTIFACTS = Path("/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts")
-EXPORT_PATH = Path(__file__).resolve().parents[2] / "ame2" / "NN_models" / "g1LivoxMapping_perframe_phase2.pt"
+NN_MODELS = Path(__file__).resolve().parents[2] / "ame2" / "NN_models"
+EXPORT_PATH = NN_MODELS / "g1LivoxMapping_perframe_phase2.pt"
+OFFICIAL_PATH = NN_MODELS / "g1LivoxMapping_perframe.pt"
 
 
 def _samplers(seed: int, difficulties: tuple[float, ...]) -> tuple[LidarSampler, LidarSampler]:
@@ -86,6 +88,13 @@ def _eval_unet(net: GatedResidualUNet, batch: dict[str, torch.Tensor]) -> dict[s
     return summarize_prediction(batch["measurement"], mean, logv, batch["gt"])
 
 
+@torch.no_grad()
+def _eval_script(path: Path, batch: dict[str, torch.Tensor]) -> dict[str, float]:
+    model = torch.jit.load(str(path), map_location=batch["x"].device).eval()
+    mean, logv = model(batch["x"])
+    return summarize_prediction(batch["measurement"], mean, logv, batch["gt"])
+
+
 def _train_recon(
     sampler: LidarSampler,
     val: dict[str, torch.Tensor],
@@ -98,11 +107,13 @@ def _train_recon(
     net = ReconstructionNet().to(device)
     print(f"recon params {count_parameters(net)}", flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1), eta_min=lr * 0.05)
     generator = _generator(device, seed)
     history = []
     best_state = None
     best_score = -1.0
     t0 = time.perf_counter()
+    eval_every = max(200, steps // 50)
     for step in range(1, steps + 1):
         net.train()
         batch = _take(sampler, batch_size, generator)
@@ -117,13 +128,17 @@ def _train_recon(
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         opt.step()
-        if step == 1 or step % 200 == 0 or step == steps:
+        sched.step()
+        if step == 1 or step % eval_every == 0 or step == steps:
             stats = _eval_recon(net, val, 0.1)
             stats["step"] = step
             stats["loss"] = float(loss.detach())
+            stats["lr"] = float(sched.get_last_lr()[0])
             stats["seconds"] = time.perf_counter() - t0
             history.append(stats)
-            score = stats["gt_covered_5cm"]
+            # Balance coverage and precision so an early checkpoint that keeps
+            # flying points does not beat a converged one.
+            score = stats["gt_covered_5cm"] * stats["within_5cm"]
             score = -1.0 if score != score else score
             if score > best_score:
                 best_score = score
@@ -155,11 +170,13 @@ def _train_unet(
     net = GatedResidualUNet().to(device)
     print(f"unet params {count_parameters(net)}", flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1), eta_min=lr * 0.05)
     generator = _generator(device, seed)
     history = []
     best_state = None
     best_score = -1.0
     t0 = time.perf_counter()
+    eval_every = max(200, steps // 40)
     for step in range(1, steps + 1):
         net.train()
         batch = _take(sampler, batch_size, generator)
@@ -173,10 +190,12 @@ def _train_unet(
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         opt.step()
-        if step == 1 or step % 200 == 0 or step == steps:
+        sched.step()
+        if step == 1 or step % eval_every == 0 or step == steps:
             stats = _eval_unet(net, val)
             stats["step"] = step
             stats["loss"] = float(loss.detach())
+            stats["lr"] = float(sched.get_last_lr()[0])
             stats["seconds"] = time.perf_counter() - t0
             history.append(stats)
             score = stats["gt_covered_5cm"]
@@ -206,13 +225,13 @@ def _calibrate(net: ReconstructionNet, sampler: LidarSampler, batches: int, batc
         packed.append((net(batch["x"]), batch["x"], batch["gt"]))
     best_t = 0.1
     best = float("inf")
-    for temperature in torch.logspace(-1.7, 0.5, 24).tolist():
-        gaps = [temperature_scale_gap(logits, x[:, 0], gt, temperature) for logits, x, gt in packed]
-        score = float(sum(gaps) / len(gaps))
+    for temperature in torch.logspace(-1.5, 0.3, 32).tolist():
+        nlls = [temperature_nll(logits, x[:, 0], gt, temperature) for logits, x, gt in packed]
+        score = float(sum(nlls) / len(nlls))
         if score < best:
             best = score
             best_t = float(temperature)
-    print(f"temperature {best_t:.4f} scale gap {best:.4f} (official start 0.1)", flush=True)
+    print(f"temperature {best_t:.4f} val_nll {best:.4f} (official start 0.1)", flush=True)
     return best_t
 
 
@@ -240,15 +259,15 @@ def _export(net: ReconstructionNet, temperature: float, path: Path) -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
     path.parent.mkdir(parents=True, exist_ok=True)
-    scripted.save(str(path))
-    # The sensor freezes after load. Reload to confirm the file is not tied to one batch.
-    loaded = torch.jit.load(str(path), map_location=device).eval()
+    frozen.save(str(path))
+    # Reload and freeze again just like LivoxNeuralMapSensor does, checking a non-power-of-2 batch.
+    loaded = torch.jit.freeze(torch.jit.load(str(path), map_location=device).eval())
     probe = torch.full((3, 1, 201, 101), -0.2, device=device)
     with torch.inference_mode():
         a = export(probe)
         b = loaded(probe)
     assert torch.allclose(a[0], b[0], atol=1e-5, rtol=1e-5)
-    print(f"saved {path}", flush=True)
+    print(f"saved frozen {path}", flush=True)
 
 
 def _preview(net: ReconstructionNet, batch: dict[str, torch.Tensor], temperature: float, path: Path) -> None:
@@ -285,7 +304,8 @@ def _preview(net: ReconstructionNet, batch: dict[str, torch.Tensor], temperature
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--steps", type=int, default=8000)
+    parser.add_argument("--steps", type=int, default=20000)
+    parser.add_argument("--unet-steps", type=int, default=8000)
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=0)
@@ -298,19 +318,29 @@ def main() -> None:
     torch.backends.cudnn.benchmark = True
 
     train_sampler, hold_sampler = _samplers(args.seed, difficulties)
-    val = _take(hold_sampler, 16, _generator(hold_sampler.device, args.seed + 50))
-    report: dict = {"steps": args.steps, "batch": args.batch, "lr": args.lr}
+    val = _take(hold_sampler, 32, _generator(hold_sampler.device, args.seed + 50))
+    report: dict = {"steps": args.steps, "unet_steps": args.unet_steps, "batch": args.batch, "lr": args.lr}
+    if OFFICIAL_PATH.is_file():
+        official_stats = _eval_script(OFFICIAL_PATH, val)
+        report["official"] = official_stats
+        print(
+            "official val "
+            f"cover5 {official_stats['gt_covered_5cm']:.3f} within5 {official_stats['within_5cm']:.3f} "
+            f"median {official_stats['median_m']:.4f} edge {official_stats['edge_recall_5cm']:.3f} "
+            f"corr {official_stats['err_std_corr']:.3f}",
+            flush=True,
+        )
     recon = None
     temperature = 0.1
     if args.arch in ("recon", "both"):
         recon, history = _train_recon(train_sampler, val, args.steps, args.batch, args.lr, args.seed + 1)
         torch.save(recon.state_dict(), args.out / "phase2_recon_state.pt")
-        temperature = _calibrate(recon, hold_sampler, batches=4, batch_size=args.batch, seed=args.seed + 90)
+        temperature = _calibrate(recon, hold_sampler, batches=8, batch_size=args.batch, seed=args.seed + 90)
         final = _eval_recon(recon, val, temperature)
         final["temperature"] = temperature
         report["recon"] = {"history": history, "final": final}
     if args.arch in ("unet", "both"):
-        unet, history = _train_unet(train_sampler, val, args.steps, args.batch, args.lr, args.seed + 2)
+        unet, history = _train_unet(train_sampler, val, args.unet_steps, args.batch, args.lr, args.seed + 2)
         final = _eval_unet(unet, val)
         report["unet"] = {"history": history, "final": final, "params": count_parameters(unet)}
     if recon is not None:

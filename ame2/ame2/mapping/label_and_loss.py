@@ -15,8 +15,8 @@ import torch.nn.functional as F
 from ame2.mapping.recon_net import HOLE, VALID_ABOVE, mode_candidates
 
 TOLERANCE_M = 0.05
-FOCAL_GAMMA = 2.0
-SPIKE_WEIGHT = 3.0
+FOCAL_GAMMA = 1.0
+SPIKE_WEIGHT = 1.5
 EDGE_GAIN = 4.0
 
 
@@ -69,10 +69,11 @@ def make_labels(
     class_w = (class_w / class_w.mean()).clamp(0.25, 4.0)
     edges = edge_weight(gt)
     weight = class_w[target] * edges
-    # A measured cell that should be a hole has to outweigh "keep the raw return",
-    # otherwise the rare flying points lose to the much larger mode-0 class.
+    # A measured cell that should be a hole outweighs keeping the raw return on
+    # flat ground, without multiplying on top of the edge weight and suppressing
+    # real step or pole returns.
     spike = mode2 & meas_valid
-    weight = torch.where(spike, class_w[0] * SPIKE_WEIGHT * edges, weight)
+    weight = torch.where(spike, torch.maximum(weight, class_w[0] * SPIKE_WEIGHT), weight)
     return target, weight
 
 
@@ -100,7 +101,7 @@ def beta_nll_loss(
     ``pred`` and ``logv`` are ``(B, 1, H, W)`` or ``(B, H, W)``.
     """
     pred = pred.squeeze(1).float()
-    logv = logv.squeeze(1).float()
+    logv = logv.squeeze(1).float().clamp(-9.0, 4.0)
     finite = torch.isfinite(gt)
     safe_gt = torch.where(finite, gt, torch.zeros_like(gt))
     var = logv.exp().clamp(1.0e-4, 1.0e2)
