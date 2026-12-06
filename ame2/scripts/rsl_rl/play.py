@@ -52,6 +52,7 @@ parser.add_argument("--overwrite_drop", type=float, default=None, help="Override
 parser.add_argument("--terrains", type=str, default=None, help="Comma-separated sub-terrains at equal proportion (one column each).")
 parser.add_argument("--terrain_rows", type=int, default=None, help="Terrain-generator rows when --terrains is set.")
 parser.add_argument("--eval_episodes", type=int, default=None, help="Student play: finish this many episodes per env, write reach/early-stop stats, then exit.")
+parser.add_argument("--episode_s", type=float, default=None, help="Override episode length in seconds and hold the pose command for that long. Use this for recordings longer than the 16 s default, which otherwise resets the robot.")
 parser.add_argument("--eval_out", type=str, default=None, help="JSON path for --eval_episodes.")
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
@@ -481,6 +482,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if args_cli.eval_episodes is not None:
         # The per-env marker draw is play visualization, not the reach metric.
         args_cli.no_markers = True
+    if args_cli.episode_s is not None:
+        env_cfg.episode_length_s = float(args_cli.episode_s)
+        pose_cmd = getattr(env_cfg.commands, "base_pose", None)
+        if pose_cmd is not None:
+            # Default resampling is 16.01 s. Past that the goal jumps and the robot is sent elsewhere.
+            hold = float(args_cli.episode_s) + 1.0
+            pose_cmd.resampling_time_range = (hold, hold)
+        print(f"[INFO] episode_length_s = {args_cli.episode_s}")
     # grab task name for checkpoint path
     task_name = args_cli.task.split(":")[-1]
     train_task_name = task_name.replace("-Play", "")

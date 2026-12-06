@@ -65,44 +65,55 @@ def _frame(k: int) -> str:
     norm = colors.Normalize(*A.clim)  # one colour scale for the whole clip
     cmap = colormaps["viridis"]
 
-    fig = plt.figure(figsize=(16, 9), dpi=A.dpi)
+    fig = plt.figure(figsize=(14, 8) if A.no3d else (16, 9), dpi=A.dpi)
     fig.patch.set_facecolor("white")
-    gs = fig.add_gridspec(3, 3, width_ratios=[1.7, 0.5, 0.5], height_ratios=[1, 1, 0.9], hspace=0.35, wspace=0.12,
-                          left=0.01, right=0.94, top=0.9, bottom=0.07)
+    if A.no3d:
+        # The 3D wireframe can stall for minutes on a long clip. Top-down is enough to judge the map.
+        gs = fig.add_gridspec(2, 2, height_ratios=[1.35, 0.75], hspace=0.28, wspace=0.08,
+                              left=0.04, right=0.92, top=0.88, bottom=0.08)
+        profile_spec = gs[1, :]
+    else:
+        gs = fig.add_gridspec(3, 3, width_ratios=[1.7, 0.5, 0.5], height_ratios=[1, 1, 0.9], hspace=0.35, wspace=0.12,
+                              left=0.01, right=0.94, top=0.9, bottom=0.07)
+        profile_spec = gs[2, 1:]
 
-    # --- 3D view following the robot ---
-    ax = fig.add_subplot(gs[:, 0], projection="3d", computed_zorder=False)
-    ax.plot_wireframe(Xw, Yw, gt, rstride=2, cstride=2, color="0.4", linewidth=0.5, alpha=0.7)
-    m = seen.ravel()
-    ax.scatter(Xw.ravel()[m], Yw.ravel()[m], est.ravel()[m], c=est.ravel()[m], cmap=cmap, norm=norm,
-               s=9, marker="s", linewidths=0, depthshade=False, alpha=0.95)
-    if hits_in.any():
-        h = hits[hits_in]
-        ax.scatter(h[:, 0], h[:, 1], h[:, 2], s=1.2, c="#d62728", alpha=0.5, depthshade=False)
-    body = d["body_pos"][k]
-    ax.scatter(body[:, 0], body[:, 1], body[:, 2], s=16, c="k", depthshade=False)
-    half = max(cx1 - cx0, cy1 - cy0) / 2 + 0.3
-    mx, my = c * (cx0 + cx1) / 2 + bp[0], s * (cx0 + cx1) / 2 + bp[1]
-    ax.set_xlim(mx - half, mx + half); ax.set_ylim(my - half, my + half); ax.set_zlim(zlo, zhi + 0.9)
-    ax.set_box_aspect((1, 1, (A.zspan + 0.9) / (2 * half)), zoom=1.3)
-    ax.view_init(elev=30, azim=np.degrees(yaw) - 145)
-    ax.set_axis_off()
-    ax.set_title("neural map cells (colour = height) on the true terrain (grey mesh)\nred: current lidar scan, black: robot links",
-                 fontsize=12)
+        ax = fig.add_subplot(gs[:, 0], projection="3d", computed_zorder=False)
+        ax.plot_wireframe(Xw, Yw, gt, rstride=2, cstride=2, color="0.4", linewidth=0.5, alpha=0.7)
+        m = seen.ravel()
+        ax.scatter(Xw.ravel()[m], Yw.ravel()[m], est.ravel()[m], c=est.ravel()[m], cmap=cmap, norm=norm,
+                   s=9, marker="s", linewidths=0, depthshade=False, alpha=0.95)
+        if hits_in.any():
+            h = hits[hits_in]
+            ax.scatter(h[:, 0], h[:, 1], h[:, 2], s=1.2, c="#d62728", alpha=0.5, depthshade=False)
+        body = d["body_pos"][k]
+        ax.scatter(body[:, 0], body[:, 1], body[:, 2], s=16, c="k", depthshade=False)
+        half = max(cx1 - cx0, cy1 - cy0) / 2 + 0.3
+        mx, my = c * (cx0 + cx1) / 2 + bp[0], s * (cx0 + cx1) / 2 + bp[1]
+        ax.set_xlim(mx - half, mx + half); ax.set_ylim(my - half, my + half); ax.set_zlim(zlo, zhi + 0.9)
+        ax.set_box_aspect((1, 1, (A.zspan + 0.9) / (2 * half)), zoom=1.3)
+        ax.view_init(elev=30, azim=np.degrees(yaw) - 145)
+        ax.set_axis_off()
+        ax.set_title("neural map cells (colour = height) on the true terrain (grey mesh)\nred: current lidar scan, black: robot links",
+                     fontsize=12)
 
     # --- top-down truth / estimate (robot frame: forward = up, left = left) ---
     ext = [cy1, cy0, cx0, cx1]
+    top_axes = []
     for col, (img, name) in enumerate([(gt, "true terrain height"), (est_m, "neural map height")]):
-        a = fig.add_subplot(gs[0:2, 1 + col])
+        if A.no3d:
+            a = fig.add_subplot(gs[0, col])
+        else:
+            a = fig.add_subplot(gs[0:2, 1 + col])
         im = a.imshow(img, origin="lower", extent=ext, cmap=cmap, norm=norm, interpolation="nearest")
         a.plot(0, 0, marker="^", ms=10, color="w", mec="k")
         a.set_title(name, fontsize=11); a.set_xticks([]); a.set_yticks([])
         a.set_facecolor("0.88")
-    cb = fig.colorbar(im, ax=fig.axes[-2:], location="right", fraction=0.04, pad=0.02)
+        top_axes.append(a)
+    cb = fig.colorbar(im, ax=top_axes, location="right", fraction=0.04, pad=0.02)
     cb.set_label("z [m]", fontsize=9); cb.ax.tick_params(labelsize=8)
 
     # --- elevation profile along the heading (centre row) ---
-    a = fig.add_subplot(gs[2, 1:])
+    a = fig.add_subplot(profile_spec)
     j = int(np.argmin(np.abs(ys)))
     a.plot(xs, gt[:, j], color="0.2", lw=2.2, label="true terrain")
     a.plot(xs, est_m[:, j], color="#1f77b4", lw=1.8, marker=".", ms=3, label="neural map")
@@ -133,6 +144,7 @@ def main():
     p.add_argument("--crop_x", type=float, nargs=2, default=(-1.0, 2.5)); p.add_argument("--crop_y", type=float, nargs=2, default=(-1.2, 1.2))
     p.add_argument("--dpi", type=int, default=120); p.add_argument("--workers", type=int, default=8)
     p.add_argument("--speed", type=float, default=1.0, help="playback speed (1 = real time)")
+    p.add_argument("--no3d", action="store_true", help="Skip the 3D panel. It can stall on long clips; the top-down views remain.")
     A = p.parse_args()
     D = _load(A.npz)
     # clip-wide colour scale: robust range of the true terrain inside the crop
