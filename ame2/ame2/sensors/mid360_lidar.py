@@ -78,7 +78,7 @@ def add_noise(
         sensor_pos_w: (E, 3) world sensor origins.
         ray_dirs_w: (E, R, 3) world ray directions.
         enable: master switch; False (default) returns the hits unchanged.
-        generator: optional torch generator. A fresh one is used when omitted.
+        generator: optional torch generator. Uses PyTorch's default device RNG when omitted.
     """
     if not enable:
         return ray_hits_w
@@ -86,8 +86,6 @@ def add_noise(
     # importable without a simulator.
     from ame2.mapping.lidar_noise_model import apply_lidar_noise, sample_noise_cfg
 
-    if generator is None:
-        generator = torch.Generator(device=ray_hits_w.device)
     cfg = sample_noise_cfg(ray_hits_w.shape[0], generator, ray_hits_w.device)
     return apply_lidar_noise(ray_hits_w, sensor_pos_w, ray_dirs_w, cfg, generator)
 

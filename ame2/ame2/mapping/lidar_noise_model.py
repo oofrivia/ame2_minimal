@@ -35,7 +35,11 @@ class LidarNoiseCfg:
     min_range_m: float = 0.05
 
 
-def sample_noise_cfg(batch: int, generator: torch.Generator, device: torch.device | str) -> LidarNoiseCfg:
+def sample_noise_cfg(
+    batch: int,
+    generator: torch.Generator | None,
+    device: torch.device | str,
+) -> LidarNoiseCfg:
     """Draw one noise level per scan. Ranges follow the phase-1 plan."""
 
     def u(lo: float, hi: float) -> torch.Tensor:
@@ -66,7 +70,7 @@ def apply_lidar_noise(
     sensor_pos_w: torch.Tensor,
     ray_dirs_w: torch.Tensor,
     cfg: LidarNoiseCfg,
-    generator: torch.Generator,
+    generator: torch.Generator | None = None,
     enable: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return noisy hit points. ``ray_hits_w`` is (B, R, 3); misses are non-finite.
