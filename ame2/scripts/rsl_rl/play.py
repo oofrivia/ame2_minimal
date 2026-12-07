@@ -45,7 +45,18 @@ parser.add_argument("--terrain", type=str, default=None, help="Select a single s
 parser.add_argument("--difficulty", type=float, default=None, help="Pin the terrain difficulty (sets difficulty_range=(d, d)).")
 parser.add_argument("--terrain_height", type=float, default=None, help="Pin the selected terrain's height (sets min_height = max_height, making it difficulty-independent); climb_up / climb_down style terrains only.")
 parser.add_argument("--record_nmap", type=str, default=None, help="Student tasks: record env 0's neural map vs. the true terrain to this .npz for --video_length steps, then exit (render with render_neural_map.py).")
+parser.add_argument("--record_bag", type=str, default=None, help="Student tasks: record env 0's single-frame lidar scans, odom, and tf to a ROS 1 .bag for --video_length steps, then exit.")
 parser.add_argument("--goal_x_range", type=float, nargs=2, default=None, help="Override the selected terrain's goal-patch x sampling range (tile-local, m) so commanded goals land far across the terrain feature; requires --terrain.")
+parser.add_argument("--jit_model", type=str, default=None, help="Override LivoxNeuralMapSensorCfg.jit_model_path (relative to ame2/ or absolute).")
+parser.add_argument("--lidar_noise", action="store_true", default=False, help="Enable Mid360RayCasterCfg.enable_noise for this run.")
+parser.add_argument("--overwrite_drop", type=float, default=None, help="Override neural-map overwrite_drop_m (deployment uses 0.15).")
+parser.add_argument("--terrains", type=str, default=None, help="Comma-separated sub-terrains at equal proportion (one column each).")
+parser.add_argument("--terrain_rows", type=int, default=None, help="Terrain-generator rows when --terrains is set.")
+parser.add_argument("--eval_episodes", type=int, default=None, help="Student play: finish this many episodes per env, write reach/early-stop stats, then exit.")
+parser.add_argument("--episode_s", type=float, default=None, help="Override episode length in seconds and hold the pose command for that long. Use this for recordings longer than the 16 s default, which otherwise resets the robot.")
+parser.add_argument("--viewer_eye", type=float, nargs=3, default=None, help="Third-person camera eye in the robot frame (x y z).")
+parser.add_argument("--viewer_lookat", type=float, nargs=3, default=None, help="Third-person camera look-at point in the robot frame (x y z).")
+parser.add_argument("--eval_out", type=str, default=None, help="JSON path for --eval_episodes.")
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -65,6 +76,7 @@ simulation_app = app_launcher.app
 """Rest everything follows."""
 
 import gymnasium as gym
+import json
 import os
 import time
 import torch
@@ -365,9 +377,122 @@ class FlyController:
         self.robot.set_external_force_and_torque(force, torque, body_ids=self.body_ids, is_global=True)
 
 
+# Filled after the env exists. The curriculum hook runs during the initial reset,
+# before this tensor is allocated, and those resets are ignored.
+_REACH = {"finished": None, "limit": 0, "rows": []}
+
+
+def _phase3_reach(env, env_ids, command_name: str, move_up_dist: float = 0.5, move_down_dist: float = 4.0):
+    """Record pre-reset goal distance without moving the terrain curriculum.
+
+    Called from ``_reset_idx`` before the scene reset, so the base pose is still
+    the pose that ended the episode. Horizontal distance is the world-frame gap
+    to ``pos_command_w``.
+    """
+    finished = _REACH["finished"]
+    if finished is None:
+        return 0.0
+    if isinstance(env_ids, slice):
+        ids = torch.arange(env.num_envs, device=env.device)
+    else:
+        ids = torch.as_tensor(env_ids, device=env.device, dtype=torch.long).reshape(-1)
+    live = env.episode_length_buf[ids] > 1
+    ids = ids[live]
+    if ids.numel() == 0:
+        return 0.0
+    room = _REACH["limit"] - finished[ids]
+    ids = ids[room > 0]
+    if ids.numel() == 0:
+        return 0.0
+    command = env.command_manager.get_term(command_name)
+    robot = env.scene["robot"]
+    dist = torch.norm(command.pos_command_w[ids, :2] - robot.data.root_pos_w[ids, :2], dim=-1)
+    timed_out = env.termination_manager.time_outs[ids]
+    t_left = (env.max_episode_length - env.episode_length_buf[ids]) * env.step_dt
+    reached = dist < move_up_dist
+    reached_late = reached & (t_left < 4.0)
+    names = _REACH.get("names")
+    if names is None:
+        names = _terrain_column_names(env)
+        _REACH["names"] = names
+    for index in range(ids.numel()):
+        env_i = int(ids[index])
+        name = names[env_i] if names is not None else "all"
+        _REACH["rows"].append({
+            "terrain": name,
+            "dist": float(dist[index]),
+            "reached": bool(reached[index].item()),
+            "reached_late": bool(reached_late[index].item()),
+            "early": bool((~timed_out)[index].item()),
+            "timeout": bool(timed_out[index].item()),
+        })
+    finished[ids] += 1
+    return float(dist.mean())
+
+
+def _terrain_column_names(env):
+    terrain = env.scene.terrain
+    gen = getattr(terrain.cfg, "terrain_generator", None)
+    types = getattr(terrain, "terrain_types", None)
+    if gen is None or types is None:
+        return None
+    labels = list(gen.sub_terrains)
+    proportions = np.array([float(sub.proportion) for sub in gen.sub_terrains.values()], dtype=np.float64)
+    proportions /= proportions.sum()
+    cdf = np.cumsum(proportions)
+    num_cols = int(gen.num_cols)
+    column = []
+    for index in range(num_cols):
+        sub_index = int(np.min(np.where(index / num_cols + 0.001 < cdf)[0]))
+        column.append(labels[sub_index])
+    return [column[int(types[i])] if int(types[i]) < num_cols else f"type_{int(types[i])}" for i in range(types.shape[0])]
+
+
+def _write_reach(path: str | None):
+    rows = _REACH["rows"]
+    by = {}
+    for row in rows:
+        slot = by.setdefault(row["terrain"], {"episodes": 0, "reached": 0, "reached_late": 0, "early": 0, "timeout": 0, "dist_sum": 0.0})
+        slot["episodes"] += 1
+        slot["reached"] += int(row["reached"])
+        slot["reached_late"] += int(row["reached_late"])
+        slot["early"] += int(row["early"])
+        slot["timeout"] += int(row["timeout"])
+        slot["dist_sum"] += row["dist"]
+    for slot in by.values():
+        n = max(slot["episodes"], 1)
+        slot["mean_end_dist_m"] = slot.pop("dist_sum") / n
+    report = {
+        "episodes": len(rows),
+        "reached": sum(int(r["reached"]) for r in rows),
+        "reached_late": sum(int(r["reached_late"]) for r in rows),
+        "early": sum(int(r["early"]) for r in rows),
+        "timeout": sum(int(r["timeout"]) for r in rows),
+        "mean_end_dist_m": float(np.mean([r["dist"] for r in rows])) if rows else float("nan"),
+        "by_terrain": by,
+    }
+    text = json.dumps(report)
+    print(f"[EVAL_RESULT] {text}", flush=True)
+    if path:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        print(f"[EVAL] wrote {path}", flush=True)
+
+
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     """Play with RSL-RL agent."""
+    if args_cli.eval_episodes is not None:
+        # The per-env marker draw is play visualization, not the reach metric.
+        args_cli.no_markers = True
+    if args_cli.episode_s is not None:
+        env_cfg.episode_length_s = float(args_cli.episode_s)
+        pose_cmd = getattr(env_cfg.commands, "base_pose", None)
+        if pose_cmd is not None:
+            # Default resampling is 16.01 s. Past that the goal jumps and the robot is sent elsewhere.
+            hold = float(args_cli.episode_s) + 1.0
+            pose_cmd.resampling_time_range = (hold, hold)
+        print(f"[INFO] episode_length_s = {args_cli.episode_s}")
     # grab task name for checkpoint path
     task_name = args_cli.task.split(":")[-1]
     train_task_name = task_name.replace("-Play", "")
@@ -411,6 +536,31 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # single-terrain selection: re-filter from the full training generator (the
     # play cfg's __post_init__ already narrowed sub_terrains to its hardcoded
     # pick, so the original module-level cfg is the source of truth here)
+    if args_cli.terrain is not None and args_cli.terrains is not None:
+        raise ValueError("Pass only one of --terrain and --terrains.")
+    if args_cli.terrains is not None:
+        import copy as _copy
+        from ame2.tasks.terrains import AME2_TERRAINS_CFG_G1 as _FULL_TG
+        names = [name.strip() for name in args_cli.terrains.split(",") if name.strip()]
+        missing = [name for name in names if name not in _FULL_TG.sub_terrains]
+        if missing:
+            raise ValueError(f"Unknown terrain(s) {missing}. Available: {sorted(_FULL_TG.sub_terrains)}")
+        chosen = {}
+        for name in names:
+            selected = _copy.deepcopy(_FULL_TG.sub_terrains[name])
+            selected.proportion = 1.0
+            # Flat-patch tensors are sized by the first terrain. test_1/test_2 sample 10
+            # patches and the locomotion tiles sample 30, so a mixed grid crashes.
+            patches = getattr(selected, "flat_patch_sampling", None) or {}
+            for patch in patches.values():
+                patch.num_patches = 10
+            chosen[name] = selected
+        generator = env_cfg.scene.terrain.terrain_generator
+        generator.sub_terrains = chosen
+        generator.num_cols = len(names)
+        if args_cli.terrain_rows is not None:
+            generator.num_rows = args_cli.terrain_rows
+        generator.curriculum = False
     if args_cli.terrain is not None:
         import copy as _copy
         from ame2.tasks.terrains import AME2_TERRAINS_CFG_G1 as _FULL_TG
@@ -431,8 +581,46 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if args_cli.difficulty is not None:
         env_cfg.scene.terrain.terrain_generator.difficulty_range = (args_cli.difficulty, args_cli.difficulty)
 
+    neural_map_cfg = getattr(env_cfg.scene, "neural_map", None)
+    lidar_cfg = getattr(env_cfg.scene, "lidar_cam", None)
+    if args_cli.jit_model is not None:
+        if neural_map_cfg is None:
+            raise ValueError("--jit_model requires a scene with neural_map.")
+        neural_map_cfg.jit_model_path = args_cli.jit_model
+        print(f"[INFO] jit_model_path = {args_cli.jit_model}")
+    if args_cli.lidar_noise:
+        if lidar_cfg is None:
+            raise ValueError("--lidar_noise requires a scene with lidar_cam.")
+        lidar_cfg.enable_noise = True
+        print("[INFO] lidar noise enabled")
+    if args_cli.overwrite_drop is not None:
+        if neural_map_cfg is None:
+            raise ValueError("--overwrite_drop requires a scene with neural_map.")
+        neural_map_cfg.overwrite_drop_m = args_cli.overwrite_drop
+        print(f"[INFO] overwrite_drop_m = {args_cli.overwrite_drop}")
+    if args_cli.eval_episodes is not None:
+        if neural_map_cfg is None or getattr(env_cfg.curriculum, "terrain_levels", None) is None:
+            raise ValueError("--eval_episodes requires the student play task (neural map and terrain curriculum).")
+        neural_map_cfg.keep_debug_buffers = False
+        neural_map_cfg.inference_chunk = 512
+        if lidar_cfg is not None:
+            lidar_cfg.keep_world_ray_buffers = False
+        env_cfg.curriculum.terrain_levels.func = _phase3_reach
+        env_cfg.scene.terrain.terrain_generator.curriculum = False
+        _REACH["limit"] = args_cli.eval_episodes
+
+    if args_cli.viewer_eye is not None:
+        env_cfg.viewer.eye = tuple(args_cli.viewer_eye)
+        print(f"[INFO] viewer.eye = {env_cfg.viewer.eye}")
+    if args_cli.viewer_lookat is not None:
+        env_cfg.viewer.lookat = tuple(args_cli.viewer_lookat)
+        print(f"[INFO] viewer.lookat = {env_cfg.viewer.lookat}")
+
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+    if args_cli.eval_episodes is not None:
+        # The constructor reset ran while ``finished`` was still None, so it is not counted.
+        _REACH["finished"] = torch.zeros(env.unwrapped.num_envs, dtype=torch.long, device=env.unwrapped.device)
 
     # convert to single-agent instance if required by the RL algorithm
     if isinstance(env.unwrapped, DirectMARLEnv):
@@ -629,10 +817,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     print("=" * 50 + "\n")
 
     timestep = 0
+    eval_step = 0
     nmap_recorder = None
     if args_cli.record_nmap:
         from neural_map_recorder import NeuralMapRecorder
         nmap_recorder = NeuralMapRecorder(env, args_cli.record_nmap)
+    bag_recorder = None
+    if args_cli.record_bag:
+        from lidar_bag_recorder import LidarBagRecorder
+        bag_recorder = LidarBagRecorder(env, args_cli.record_bag)
     # per-video outcome tracking (env 0): reached the commanded goal at least
     # once, and no early termination (fall) during the recording
     video_reached = False
@@ -714,6 +907,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             policy_nn.reset(dones)
             if nmap_recorder is not None:
                 nmap_recorder.step(dones)
+            if bag_recorder is not None:
+                bag_recorder.step(dones)
 
             # --- video outcome tracking (env 0) ---
             if args_cli.video:
@@ -828,7 +1023,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                         attention_weights is not None
                         and attention_weights.reshape(-1).numel() == xyz_nm.shape[0]
                     )
-                    if attn_matches:
+                    # Video: the spheres are the elevation grid the policy reads. Colour by
+                    # height and skip the uncertainty spikes, the raw scan and the full
+                    # model-input grid, which otherwise cover the robot.
+                    if args_cli.video:
+                        est_rel = nm_data[:, :, 0]
+                        lo = torch.quantile(est_rel.detach().reshape(-1).float(), 0.05)
+                        hi = torch.quantile(est_rel.detach().reshape(-1).float(), 0.95)
+                        norm_h = ((est_rel - lo) / (hi - lo + 1e-6)).clamp(0.0, 1.0)
+                        marker_indices = (norm_h.reshape(-1) * (num_shades - 1)).long()
+                        neural_map_est_markers.visualize(translations=xyz_nm, marker_indices=marker_indices)
+                    elif attn_matches:
                         attn = attention_weights.squeeze(1).reshape(-1) # (E*504)
                         min_w = torch.min(attn)
                         max_w = torch.max(attn)
@@ -838,25 +1043,26 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                     else:
                         neural_map_est_markers.visualize(translations=xyz_nm)
 
-                    # uncertainty: cylinder height = 1-sigma std (m)
-                    unc_flat = unc.reshape(-1)
-                    unc_scales = torch.ones((unc_flat.shape[0], 3), device=unc.device)
-                    std_flat = unc_flat.clamp_min(1e-6).sqrt()
-                    unc_scales[:, 2] = torch.clamp(std_flat, min=0.01, max=1.0)
+                    if not args_cli.video:
+                        # uncertainty: cylinder height = 1-sigma std (m)
+                        unc_flat = unc.reshape(-1)
+                        unc_scales = torch.ones((unc_flat.shape[0], 3), device=unc.device)
+                        std_flat = unc_flat.clamp_min(1e-6).sqrt()
+                        unc_scales[:, 2] = torch.clamp(std_flat, min=0.01, max=1.0)
 
-                    if attn_matches:
-                        neural_map_unc_markers.visualize(translations=xyz_nm, scales=unc_scales, marker_indices=marker_indices)
-                    else:
-                        neural_map_unc_markers.visualize(translations=xyz_nm, scales=unc_scales)
+                        if attn_matches:
+                            neural_map_unc_markers.visualize(translations=xyz_nm, scales=unc_scales, marker_indices=marker_indices)
+                        else:
+                            neural_map_unc_markers.visualize(translations=xyz_nm, scales=unc_scales)
 
-                    # terminal readout: std stats of the queried map (viewed env)
-                    std_env = unc[env_idx].clamp_min(0.0).sqrt()
-                    print(f"neural_map std (env {env_idx}): "
-                          f"mean {float(std_env.mean()):.3f}  min {float(std_env.min()):.3f}  "
-                          f"max {float(std_env.max()):.3f}", end="\r", flush=True)
-                    
+                        # terminal readout: std stats of the queried map (viewed env)
+                        std_env = unc[env_idx].clamp_min(0.0).sqrt()
+                        print(f"neural_map std (env {env_idx}): "
+                              f"mean {float(std_env.mean()):.3f}  min {float(std_env.min()):.3f}  "
+                              f"max {float(std_env.max()):.3f}", end="\r", flush=True)
+
                     # B) local scan grid (per-frame model input)
-                    if hasattr(nm_sensor, "_sensor_z_local"):
+                    if not args_cli.video and hasattr(nm_sensor, "_sensor_z_local"):
                         z_local = nm_sensor._sensor_z_local # (E, Ls, Ws)
                         B, Ls, Ws = z_local.shape
                         em_cfg = nm_sensor.cfg
@@ -891,7 +1097,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                         local_scan_markers.visualize(translations=xyz_em)
 
                     # C) raw lidar point cloud
-                    if hasattr(nm_sensor, "_raw_hits_w"):
+                    if not args_cli.video and hasattr(nm_sensor, "_raw_hits_w"):
                         raw_hits = nm_sensor._raw_hits_w
                         # hits are tagged per env; draw only the viewed env
                         if hasattr(nm_sensor, "_raw_hits_env"):
@@ -1002,9 +1208,22 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
             sim_time += dt
 
-        if args_cli.video or nmap_recorder is not None:
+        if args_cli.eval_episodes is not None:
+            eval_step += 1
+            finished_now = int(_REACH["finished"].min().item())
+            if eval_step % 200 == 0:
+                print(
+                    f"[EVAL] step {eval_step} episodes_min {finished_now}/{args_cli.eval_episodes} "
+                    f"logged {len(_REACH['rows'])}",
+                    flush=True,
+                )
+            cap = args_cli.eval_episodes * int(env.unwrapped.max_episode_length)
+            if finished_now >= args_cli.eval_episodes or eval_step >= cap:
+                break
+
+        if args_cli.video or nmap_recorder is not None or bag_recorder is not None:
             timestep += 1
-            # exit after recording one video / neural-map clip
+            # exit after recording one video / neural-map / bag clip
             if timestep == args_cli.video_length:
                 break
 
@@ -1020,6 +1239,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     if nmap_recorder is not None:
         nmap_recorder.save()
+    if bag_recorder is not None:
+        bag_recorder.save()
+
+    if args_cli.eval_episodes is not None:
+        _write_reach(args_cli.eval_out)
 
     env.close()
 

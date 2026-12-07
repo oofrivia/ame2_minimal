@@ -133,6 +133,8 @@ python scripts/rsl_rl/play.py --headless \
 2. 时序融合。把自研 `.pt` 填进 `jit_model_path`，用 `play.py --fly` 飞越地形，去掉摔倒对建图的影响；用 `--return_home` 看原路返回时地图是否被擦掉。对照 `overwrite_drop_m` 为 0 和 0.15。用 `render_neural_map.py` 出 `stair_up`、`climb_up`、`stones`、`boxes`、`gap`、`beam`、`test_1`、`test_2` 的视频。
 3. 闭环。先不重训策略，只替换建图权重，在 12 类训练地形和 `test_1`、`test_2` 上比较到达率（水平距离小于 0.5 m）、早停和平均地形等级，噪声开关各测一次。若零样本可用，再在 `Ame2-G1-Gaze-Student` 上用自研图和雷达噪声做蒸馏加 RL。单卡 24 GB 时环境数从 4096 起，`inference_chunk` 用 1024 或 512，并保持 debug 缓冲关闭。对照 `modelzoo/README.md` 中学生运行的到达率（EMA 约 0.70，12 类地形平均约 0.77）。
 
+执行记录见本文第 9 节。
+
 ## 4. 建议目录
 
 ```text
@@ -338,3 +340,115 @@ U-Net 覆盖率更高但非空预测中位数 5.02 cm、90 分位 60.8 cm，不�
 `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase2_preview.png`
 
 训练日志不进 git：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase2_train.json`。
+
+## 9. 阶段 3 执行记录
+
+状态：完成仿真验证。没有重训学生策略。默认 `jit_model_path` 仍是官方 `g1LivoxMapping_perframe.pt`，`enable_noise` 默认仍是关。这一阶段只在 `play.py` 上加了本次运行用的开关：`--jit_model`、`--lidar_noise`、`--overwrite_drop`、`--terrains`、`--eval_episodes`。
+
+### 单帧
+
+留出网格与阶段 1 相同（`test_1`、`test_2`、`pit`、`peak`、独立梯子和碎石，10 块、22288 顶点）。采样种子 2026，64 帧，冻结图直接前向。模式由预测高度与三个候选的最近匹配恢复，空洞高度记为模式 2。
+
+| 模型 | 5 cm 覆盖率 | MAE | 中位数 | 非空 5 cm 内 | 边缘召回 | 误差–标准差相关 | 模式准确率 | 飞点剔除 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 官方 `.pt` | 21.43% | 4.41 cm | 0.87 cm | 91.92% | 5.72% | 0.246 | 94.58% | 35.24% |
+| 自研 `.pt` | 21.33% | 3.76 cm | 0.89 cm | 92.82% | 4.46% | 0.402 | 94.55% | 56.09% |
+
+自研混淆矩阵（行是标签，列是预测，模式 0/1/2）：
+
+```text
+[[80026, 8891, 4647],
+ [38687, 117028, 2344],
+ [9563, 6686, 1031392]]
+```
+
+官方同一批帧：
+
+```text
+[[83396, 7200, 2968],
+ [36114, 118027, 3918],
+ [13931, 6277, 1027433]]
+```
+
+模式 0/1/2 召回：自研 85.5% / 74.0% / 98.5%，官方 89.1% / 74.7% / 98.1%。自研把更多飞点判成空洞，边缘召回低约 1.3 个点，非空预测的平均误差更低。
+
+```bash
+cd ame2
+python -u scripts/neural_mapping/eval_single_frame.py --frames 64 \
+  --out /run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_single_frame.json
+```
+
+### 时序融合
+
+`Ame2-G1-Gaze-Student-Play`，策略 `modelzoo/g1_gaze_student_16000env_1000it/model_999.pt`，headless，`--fly --no_markers --num_envs 1 --video_length 120 --difficulty 0.93`。自研权重，`overwrite_drop_m = 0.15`。已观测格子的定义与阶段 0 相同。
+
+| 地形 | 格子数 | 中位误差 | 平均误差 | 90 分位 | 5 cm 内 |
+| --- | --- | --- | --- | --- | --- |
+| stair_up | 93208 | 0.00 cm | 3.67 cm | 12.73 cm | 87.6% |
+| climb_up | 155768 | 0.00 cm | 1.13 cm | 0.46 cm | 97.5% |
+| stones | 47540 | 0.00 cm | 6.35 cm | 23.00 cm | 78.3% |
+| boxes | 157508 | 0.00 cm | 1.29 cm | 1.67 cm | 92.5% |
+| gap | 110124 | 0.00 cm | 0.45 cm | 0.00 cm | 98.8% |
+| beam | 59865 | 0.00 cm | 2.08 cm | 0.07 cm | 94.9% |
+| test_1 | 98101 | 0.16 cm | 13.88 cm | 81.76 cm | 76.0% |
+| test_2 | 41239 | 0.00 cm | 0.74 cm | 0.19 cm | 95.3% |
+
+同一航迹上对照官方权重（`overwrite_drop_m = 0.15`）和自研权重关掉防擦除（`overwrite_drop_m = 0`）：
+
+| 设置 | stair_up 5 cm 内 / 平均误差 | stones 5 cm 内 / 平均误差 |
+| --- | --- | --- |
+| 自研，drop 0.15 | 87.6% / 3.67 cm | 78.3% / 6.35 cm |
+| 自研，drop 0 | 87.7% / 3.67 cm | 78.3% / 6.39 cm |
+| 官方，drop 0.15 | 88.2% / 3.65 cm | 75.4% / 7.29 cm |
+
+飞越这 2.4 秒里，0 和 0.15 的差别在 0.2 个点以内。官方在 `stair_up` 上略高，自研在 `stones` 上高 2.9 个点。
+
+原路返回用 `--return_home`，`stair_up` 难度 0.4，4 个环境，700 步（14 s）。env 0 两次都先到目标，再转向，再走回出生点。目标世界坐标跳变超过 1 m 的前后，已观测格子的 5 cm 内占比：drop 0.15 是 89.2% → 89.5%，drop 0 是 89.6% → 92.2%。返回段没有把台阶图擦掉。
+
+默认回合是 16 s，录到 20 s 时机器人会被重置并重新起飞。`play.py --episode_s` 把回合加长，并让目标指令在这段时间里不重新采样。`test_1` 用 `--episode_s 24 --video_length 1000 --fly` 录了连续 20 s：水平路程 5.75 m，从离目标 5.72 m 飞到 0.34 m，途中没有传送。`render_neural_map.py` 把已观测格子按机体航向变到世界坐标，同一世界格子后写覆盖，画成随航迹变长的彩色点云；当前雷达回波是红色，真表面是灰色，机体连杆和航迹是黑色。航程大约 6 m、高差大约 1 m，竖向按至少 2.4 倍拉开，否则三维面板会看成平面。三维面板在本进程里逐帧画，不用 fork 出来的 matplotlib 进程池。右侧仍是俯视真值和融合图，以及航向剖面。文件不进 git：俯视版 `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_test_1_20s.mp4`。第一版三维成片 `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_test_1_20s_3d.mp4` 里点云在抖。查询点平面位移小于 0.5 cm 时，融合高度变化的中位数是 0，只有 0.5% 跳过 5 cm，所以不是里程计，也不是地图在原地来回改写。记录网格跟着机体走，渲染又把每个世界格子画在当帧的采样坐标上，同一格子每帧平面挪动中位 1.3 cm；格子若跨在台阶边上，高度就跟着跳，每帧大约 144 个已有格子超过 5 cm。红色当前扫描是不重复图案，相邻帧大约 59% 的点落在上一帧 3 cm 内。钉在格子中心、只保留最靠近中心的采样之后，成片里相邻帧左侧画面的大幅变化从约 4% 降到 1.4%。这版是 `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_test_1_20s_3d_stable.mp4`。踩脚石之间的缝在灰色真表面上是坑，彩色融合点云把这些缝填成了地面。支撑面上已观测格子的平均误差是 0.89 cm、5 cm 内 94.8%；坑里中位误差 82 cm，其中 75.6% 更靠近坑沿而不是坑底。
+
+视频由 `render_neural_map.py --workers 4 --dpi 90` 生成，不进 git。八段 2.4 s 的自研飞越：
+
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_stair_up.mp4`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_climb_up.mp4`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_stones.mp4`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_boxes.mp4`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_gap.mp4`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_beam.mp4`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_test_1.mp4`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_fly_ours015_test_2.mp4`
+
+### 闭环
+
+仍是这份学生权重，不重训。14 类地形（12 类训练地形加 `test_1`、`test_2`）等比例，4 行、每类 4 个环境，难度固定 0.7（对应课程里大约 6.3/9 的几何，但这里不升档）。每个环境跑完 2 个回合，共 112 回合。到达是回合结束前水平距离小于 0.5 m；早停是超时以外的终止。调试缓冲关闭，`inference_chunk = 512`。融合阈值保持训练配置的 0，不把飞越对照里的 0.15 混进来。
+
+| 建图权重 | 雷达噪声 | 到达 | 早停 | 结束距离均值 |
+| --- | --- | --- | --- | --- |
+| 官方 | 关 | 95/112（84.8%） | 17/112（15.2%） | 0.57 m |
+| 自研 | 关 | 94/112（83.9%） | 18/112（16.1%） | 0.61 m |
+| 官方 | 开 | 94/112（83.9%） | 19/112（17.0%） | 0.59 m |
+| 自研 | 开 | 88/112（78.6%） | 23/112（20.5%） | 0.78 m |
+
+只看 12 类训练地形（96 回合）：噪声关时官方 82/96、自研 83/96；噪声开时官方 81/96、自研 76/96。`modelzoo/README.md` 的 0.70 / 0.77 是训练末期的成功 EMA，含课程和域随机，不是这张表的同一口径。
+
+噪声关闭时，换上自研图和官方图的到达率差 1 个回合，在 112 回合的抽样波动里。噪声打开后自研少 6 个回合，主要少在 `obstacles`、`stones`、`stair_up`。学生原来是用官方图、关闭雷达噪声蒸馏的，所以这一档还没有对自研图和在线噪声重新蒸馏。零样本在无噪声时已经和官方图对齐，这次没有启动大约 8 小时的蒸馏加 RL。
+
+每类地形的计数在：
+
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_reach_official_clean.json`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_reach_phase2_clean.json`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_reach_official_noise.json`
+- `/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/phase3_reach_phase2_noise.json`
+
+### 上台阶行走录包与离线建图
+
+用学生策略 `modelzoo/g1_gaze_student_16000env_1000it/model_999.pt` 在 `stair_up`（难度 0.6，目标 `--goal_x_range 4.8 5.8`，`--episode_s 24 --video_length 1000`）真实行走 20 s（不开 `--fly`）。通过 `play.py --record_bag`（`lidar_bag_recorder.py`）录制标准 ROS 1 `.bag`（`/livox/lidar` `PointCloud2`、`/odom` `Odometry`、`/tf` `world -> base -> mid360_link`）。机器人全程无重置，水平行进 5.57 m，从坑底（z = -2.0 m）爬完约 11 级台阶到顶台（z = 0.0 m，机体高度净升 +1.80 m、跨度 2.03 m，终点距目标 0.13 m），共录下 194 帧原始单帧扫描（1,719,115 个命中点）和 1000 帧位姿。
+
+离线脚本 `ame2/scripts/neural_mapping/map_from_bag.py` 只读该 `.bag` 与自研单帧权重 `g1LivoxMapping_perframe_phase2.pt`，按与在线传感器一致的 201×101 @ 0.03 m 局部栅格与 `LivoxGlobalProbWinnerPipeline`（`size_m = 14.0`、`overwrite_drop_m = 0.15`）逐帧融合，得到 31,041 个 3 cm 全局高程点。与同行 `--record_nmap` 的射线真值比对（26,633 个对齐格子）：中位误差 0.00 cm、平均误差 1.16 cm、90 分位 0.00 cm、5 cm 内 95.4%、10 cm 内 96.3%。产物不进 git：
+
+- ROS 1 点云包：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_lidar.bag`
+- 建图点云 PLY：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_neural_map.ply`
+- 四视角对比图：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_map_views.png`
+- 固定相机三维建图视频：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_up_20s_neural_map_3d.mp4`
+
+同一学生策略、同一 `stair_up` 种子，只换部署用的建图 TorchScript。`--video` 时第三视角跟随机体，画面里的色球是策略读到的 26×15 高程图（按当帧高度从蓝到红），不确定度尖峰、原始扫描和单帧输入栅格不画。官方 `g1LivoxMapping_perframe.pt` 和自研 `g1LivoxMapping_perframe_phase2.pt` 各录 10 s（500 步）：两次都到达目标，没有早停。对比视频不进 git：`/run/user/1000/cursor_agent_stores/bc-b439dcfc-c792-4afb-a96d-02b7d7fbff1f/files/artifacts/g1_stair_map_compare.mp4`。

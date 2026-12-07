@@ -127,6 +127,28 @@ def _corr(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a * b).mean() / denom)
 
 
+def predicted_modes(measurement: torch.Tensor, mean: torch.Tensor) -> torch.Tensor:
+    """Recover the selected candidate from a frozen ``(mean, logv)`` export.
+
+    The export writes the argmax candidate, so the nearest of the three
+    candidates is the mode. A hole height is mode 2 even when the measurement
+    is also the hole sentinel.
+    """
+    from ame2.mapping.recon_net import mode_candidates
+
+    grid = measurement if measurement.dim() == 4 else measurement.unsqueeze(1)
+    pred = mean if mean.dim() == 4 else mean.unsqueeze(1)
+    nearest = (mode_candidates(grid) - pred).abs().argmin(dim=1)
+    hole = pred[:, 0] <= VALID_ABOVE
+    return torch.where(hole, torch.full_like(nearest, 2), nearest)
+
+
+def confusion_counts(target: torch.Tensor, predicted: torch.Tensor) -> torch.Tensor:
+    """3×3 counts, rows are the label and columns are the prediction."""
+    flat = (target.reshape(-1) * 3 + predicted.reshape(-1)).to(torch.long)
+    return torch.bincount(flat, minlength=9).reshape(3, 3)
+
+
 def temperature_nll(
     logits: torch.Tensor,
     measurement: torch.Tensor,
